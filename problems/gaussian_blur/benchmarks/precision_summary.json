@@ -1,0 +1,402 @@
+[
+  {
+    "dtype": "fp16",
+    "k": 3,
+    "backend": "cuda_direct_tile",
+    "max_error_units": 0.5280766133740475,
+    "rms_error_units": 0.07194583098737757,
+    "differs_from_2pass": 0.03653031587600708
+  },
+  {
+    "dtype": "fp16",
+    "k": 3,
+    "backend": "cuda_sep_2pass",
+    "max_error_units": 0.532625100009206,
+    "rms_error_units": 0.07198669410836123,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "fp16",
+    "k": 3,
+    "backend": "cuda_sep_2pass_lowp",
+    "max_error_units": 0.9986912003889608,
+    "rms_error_units": 0.10173158926759275,
+    "differs_from_2pass": 0.3138103485107422
+  },
+  {
+    "dtype": "fp16",
+    "k": 3,
+    "backend": "cuda_sep_fused",
+    "max_error_units": 0.532625100009206,
+    "rms_error_units": 0.07198669410836123,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "fp16",
+    "k": 3,
+    "backend": "pytorch",
+    "max_error_units": 0.5280766133740475,
+    "rms_error_units": 0.07194583098737757,
+    "differs_from_2pass": 0.03653031587600708
+  },
+  {
+    "dtype": "fp16",
+    "k": 7,
+    "backend": "cuda_direct_tile",
+    "max_error_units": 0.7649607557771348,
+    "rms_error_units": 0.07892533638466685,
+    "differs_from_2pass": 0.13416987657546997
+  },
+  {
+    "dtype": "fp16",
+    "k": 7,
+    "backend": "cuda_sep_2pass",
+    "max_error_units": 0.7838080703719527,
+    "rms_error_units": 0.08014341527052563,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "fp16",
+    "k": 7,
+    "backend": "cuda_sep_2pass_lowp",
+    "max_error_units": 1.2016290780028995,
+    "rms_error_units": 0.1125452190081583,
+    "differs_from_2pass": 0.3901764154434204
+  },
+  {
+    "dtype": "fp16",
+    "k": 7,
+    "backend": "cuda_sep_fused",
+    "max_error_units": 0.7838080703719527,
+    "rms_error_units": 0.08014341527052563,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "fp16",
+    "k": 7,
+    "backend": "pytorch",
+    "max_error_units": 0.7649607557771348,
+    "rms_error_units": 0.07892533638466685,
+    "differs_from_2pass": 0.13416987657546997
+  },
+  {
+    "dtype": "fp16",
+    "k": 15,
+    "backend": "cuda_direct_tile",
+    "max_error_units": 0.8585730345245957,
+    "rms_error_units": 0.0827253476029327,
+    "differs_from_2pass": 0.29127395153045654
+  },
+  {
+    "dtype": "fp16",
+    "k": 15,
+    "backend": "cuda_sep_2pass",
+    "max_error_units": 0.9113196154455789,
+    "rms_error_units": 0.09378655953827307,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "fp16",
+    "k": 15,
+    "backend": "cuda_sep_2pass_lowp",
+    "max_error_units": 1.2354376502331397,
+    "rms_error_units": 0.12503788382084924,
+    "differs_from_2pass": 0.4103597402572632
+  },
+  {
+    "dtype": "fp16",
+    "k": 15,
+    "backend": "cuda_sep_fused",
+    "max_error_units": 0.9113196154455789,
+    "rms_error_units": 0.09378655953827307,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "fp16",
+    "k": 15,
+    "backend": "pytorch",
+    "max_error_units": 0.8585730345245957,
+    "rms_error_units": 0.0827253476029327,
+    "differs_from_2pass": 0.29127395153045654
+  },
+  {
+    "dtype": "fp16",
+    "k": 31,
+    "backend": "cuda_direct_tile",
+    "max_error_units": 0.8988863975281159,
+    "rms_error_units": 0.08466098158977638,
+    "differs_from_2pass": 0.4182993173599243
+  },
+  {
+    "dtype": "fp16",
+    "k": 31,
+    "backend": "cuda_sep_2pass",
+    "max_error_units": 0.9732697214069402,
+    "rms_error_units": 0.11788166058628964,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "fp16",
+    "k": 31,
+    "backend": "cuda_sep_2pass_lowp",
+    "max_error_units": 1.2431181130906586,
+    "rms_error_units": 0.14531177317463295,
+    "differs_from_2pass": 0.4193543791770935
+  },
+  {
+    "dtype": "fp16",
+    "k": 31,
+    "backend": "cuda_sep_fused",
+    "max_error_units": 0.9732697214069402,
+    "rms_error_units": 0.11788166058628964,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "fp16",
+    "k": 31,
+    "backend": "pytorch",
+    "max_error_units": 0.8988863975281159,
+    "rms_error_units": 0.08466098158977638,
+    "differs_from_2pass": 0.4182993173599243
+  },
+  {
+    "dtype": "fp16",
+    "k": 63,
+    "backend": "cuda_direct_tile",
+    "max_error_units": 0.9422503363619614,
+    "rms_error_units": 0.08783553117496948,
+    "differs_from_2pass": 0.40643924474716187
+  },
+  {
+    "dtype": "fp16",
+    "k": 63,
+    "backend": "cuda_sep_2pass",
+    "max_error_units": 1.058975561860852,
+    "rms_error_units": 0.11923430606499351,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "fp16",
+    "k": 63,
+    "backend": "cuda_sep_2pass_lowp",
+    "max_error_units": 1.1825847214254115,
+    "rms_error_units": 0.14817969475137024,
+    "differs_from_2pass": 0.4232898950576782
+  },
+  {
+    "dtype": "fp16",
+    "k": 63,
+    "backend": "cuda_sep_fused",
+    "max_error_units": 1.058975561860852,
+    "rms_error_units": 0.11923430606499351,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "fp16",
+    "k": 63,
+    "backend": "pytorch",
+    "max_error_units": 0.9422503363619614,
+    "rms_error_units": 0.08783546040441116,
+    "differs_from_2pass": 0.4064323902130127
+  },
+  {
+    "dtype": "bf16",
+    "k": 3,
+    "backend": "cuda_direct_tile",
+    "max_error_units": 0.5267964896469668,
+    "rms_error_units": 0.0720009168070897,
+    "differs_from_2pass": 0.009614408016204834
+  },
+  {
+    "dtype": "bf16",
+    "k": 3,
+    "backend": "cuda_sep_2pass",
+    "max_error_units": 0.5276686426487779,
+    "rms_error_units": 0.07200264055945797,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "bf16",
+    "k": 3,
+    "backend": "cuda_sep_2pass_lowp",
+    "max_error_units": 1.093430677699243,
+    "rms_error_units": 0.10172623859435108,
+    "differs_from_2pass": 0.31359732151031494
+  },
+  {
+    "dtype": "bf16",
+    "k": 3,
+    "backend": "cuda_sep_fused",
+    "max_error_units": 0.5276686426487779,
+    "rms_error_units": 0.07200264055945797,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "bf16",
+    "k": 3,
+    "backend": "pytorch",
+    "max_error_units": 0.5267964896469668,
+    "rms_error_units": 0.0720009168070897,
+    "differs_from_2pass": 0.009614408016204834
+  },
+  {
+    "dtype": "bf16",
+    "k": 7,
+    "backend": "cuda_direct_tile",
+    "max_error_units": 0.7626590254981733,
+    "rms_error_units": 0.07885245028396727,
+    "differs_from_2pass": 0.40263646841049194
+  },
+  {
+    "dtype": "bf16",
+    "k": 7,
+    "backend": "cuda_sep_2pass",
+    "max_error_units": 0.9184726951108155,
+    "rms_error_units": 0.10643235629825777,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "bf16",
+    "k": 7,
+    "backend": "cuda_sep_2pass_lowp",
+    "max_error_units": 1.3491302779009904,
+    "rms_error_units": 0.1325008851953412,
+    "differs_from_2pass": 0.3903166651725769
+  },
+  {
+    "dtype": "bf16",
+    "k": 7,
+    "backend": "cuda_sep_fused",
+    "max_error_units": 0.9184726951108155,
+    "rms_error_units": 0.10643235629825777,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "bf16",
+    "k": 7,
+    "backend": "pytorch",
+    "max_error_units": 0.7626590254981733,
+    "rms_error_units": 0.07885245028396727,
+    "differs_from_2pass": 0.40263646841049194
+  },
+  {
+    "dtype": "bf16",
+    "k": 15,
+    "backend": "cuda_direct_tile",
+    "max_error_units": 0.846786033299584,
+    "rms_error_units": 0.0827065089248089,
+    "differs_from_2pass": 0.39147865772247314
+  },
+  {
+    "dtype": "bf16",
+    "k": 15,
+    "backend": "cuda_sep_2pass",
+    "max_error_units": 0.9583229228684498,
+    "rms_error_units": 0.10929463280192084,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "bf16",
+    "k": 15,
+    "backend": "cuda_sep_2pass_lowp",
+    "max_error_units": 1.2371627518478132,
+    "rms_error_units": 0.1370305628400355,
+    "differs_from_2pass": 0.41042816638946533
+  },
+  {
+    "dtype": "bf16",
+    "k": 15,
+    "backend": "cuda_sep_fused",
+    "max_error_units": 0.9583229228684498,
+    "rms_error_units": 0.10929463280192084,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "bf16",
+    "k": 15,
+    "backend": "pytorch",
+    "max_error_units": 0.846786033299584,
+    "rms_error_units": 0.0827065089248089,
+    "differs_from_2pass": 0.39147865772247314
+  },
+  {
+    "dtype": "bf16",
+    "k": 31,
+    "backend": "cuda_direct_tile",
+    "max_error_units": 0.9087730428501715,
+    "rms_error_units": 0.08472545571160274,
+    "differs_from_2pass": 0.3499178886413574
+  },
+  {
+    "dtype": "bf16",
+    "k": 31,
+    "backend": "cuda_sep_2pass",
+    "max_error_units": 0.9515939883889354,
+    "rms_error_units": 0.10408939149430133,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "bf16",
+    "k": 31,
+    "backend": "cuda_sep_2pass_lowp",
+    "max_error_units": 1.044063328475652,
+    "rms_error_units": 0.13441840195765858,
+    "differs_from_2pass": 0.4195408821105957
+  },
+  {
+    "dtype": "bf16",
+    "k": 31,
+    "backend": "cuda_sep_fused",
+    "max_error_units": 0.9515939883889354,
+    "rms_error_units": 0.10408939149430133,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "bf16",
+    "k": 31,
+    "backend": "pytorch",
+    "max_error_units": 0.9087730428501715,
+    "rms_error_units": 0.08472545571160274,
+    "differs_from_2pass": 0.3499178886413574
+  },
+  {
+    "dtype": "bf16",
+    "k": 63,
+    "backend": "cuda_direct_tile",
+    "max_error_units": 0.9583750047569987,
+    "rms_error_units": 0.08789673763406815,
+    "differs_from_2pass": 0.41260653734207153
+  },
+  {
+    "dtype": "bf16",
+    "k": 63,
+    "backend": "cuda_sep_2pass",
+    "max_error_units": 1.0747121743203045,
+    "rms_error_units": 0.12076092573055426,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "bf16",
+    "k": 63,
+    "backend": "cuda_sep_2pass_lowp",
+    "max_error_units": 1.2146650235756127,
+    "rms_error_units": 0.1494409189558376,
+    "differs_from_2pass": 0.42358630895614624
+  },
+  {
+    "dtype": "bf16",
+    "k": 63,
+    "backend": "cuda_sep_fused",
+    "max_error_units": 1.0747121743203045,
+    "rms_error_units": 0.12076092573055426,
+    "differs_from_2pass": 0.0
+  },
+  {
+    "dtype": "bf16",
+    "k": 63,
+    "backend": "pytorch",
+    "max_error_units": 0.9583750047569987,
+    "rms_error_units": 0.0878967377192603,
+    "differs_from_2pass": 0.4126044511795044
+  }
+]

@@ -43,9 +43,9 @@ This is retained as a distinct algorithmic experiment: separability can save ari
 ## Planned implementations
 
 - [x] PyTorch correctness reference and meaningful baseline
-- [ ] CUDA straightforward baseline
-- [ ] CUDA named optimization variants
-- [ ] Triton implementation with explicit tile/warp choices
+- [x] CUDA straightforward baseline (`cuda_direct`)
+- [x] CUDA named optimization variants (const, tile, two-pass, two-pass lowp, fused)
+- [x] Triton implementation with explicit tile/warp choices (`triton_direct`, `triton_sep`)
 - [ ] JAX/XLA comparison with compilation separated from execution
 
 JAX is included to examine XLA lowering/fusion or a meaningful high-level numerical baseline. A GPU comparison must use the same device, values, dtype, and completion scope.
@@ -60,11 +60,13 @@ gaussian_blur/
     api.py      public entry point, contract, separability test
     cases.py    test and benchmark inputs, bytes and FLOPs
     pytorch/    F.conv2d reference (TF32 off)
-    cuda/       kernels.cu, bindings.cpp, implementation.py (stubs)
-    triton/     Triton kernel (stub)
+    cuda/       kernels.cu, bindings.cpp, implementation.py: six variants
+    triton/     Triton kernels: direct and two-pass separable, 2-D tiles
     jax/        JAX baseline (stub)
     tests/      test_gaussian_blur.py
-    docs/       design.md
+    benchmarks/ sweep.sh, run.py, capture.py, summarize.py, plot.py, precision.py
+    figures/    k_sweep.svg, size_sweep.svg
+    docs/       design.md, results.md, benchmarking.md, profiling.md
 ```
 
 ## Optimization roadmap
@@ -111,8 +113,11 @@ Separate source conformance from broader shape/dtype experiments. Use the
 
 ## Status
 
-🟨 **In Progress.** Contract, PyTorch reference and correctness suite done; CUDA, Triton and
-JAX backends not implemented yet.
+🟨 **In Progress.** Contract, reference and correctness suite, six CUDA variants and two
+Triton variants, benchmarked and profiled on the RTX 5080: [results](docs/results.md)
+([benchmarking](docs/benchmarking.md), [profiling](docs/profiling.md)). At 4096² the fused
+separable kernel runs on the memory floor up to K = 15 and is fastest to K = 31; the
+two-pass kernel is fastest at K = 63. JAX is not implemented.
 
 Follow the [optimization methodology](../../docs/methodology.md). When work
 begins, add evidence and update the [roadmap status](../../README.md#roadmap).

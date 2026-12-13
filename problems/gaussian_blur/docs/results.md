@@ -1,0 +1,380 @@
+# Results
+
+[← Gaussian Blur](../README.md) · [Design](design.md) · **Results** · [Benchmarking](benchmarking.md) · [Profiling](profiling.md)
+
+**Session:** 2026-12-07, cuda.0, RTX 5080 (84 SMs, 64 MiB L2), CUDA toolkit 13.4.92, PyTorch
+2.14.1 (CUDA 13.0, cuDNN 9.24), Triton 3.8.0, driver 615.71.09. Clocks unlocked; no other
+compute processes. The sweep took 22 minutes and passed its correctness gate first: 1414
+tests passed (100 JAX skips), and Compute Sanitizer memcheck, racecheck, synccheck and
+initcheck reported 0 errors and 0 hazards over the CUDA and Triton tests.
+
+Each timing is the **median of three run medians**, each from 100 CUDA-event samples after
+25 warm-ups, with inputs reused and output allocation included. The separable backends'
+factors are memoized per kernel tensor ([benchmarking](benchmarking.md)), so those timings
+are the kernels alone; the per-call factorization is measured separately below. Run-median
+spread: median 0.2%, max 12.2%, 6 of 424 over 5%. The JSON records no commit: the code ran
+from a synced copy identical to this tree. Compact evidence:
+[measured_summary.json](../benchmarks/measured_summary.json),
+[precision_summary.json](../benchmarks/precision_summary.json).
+
+**Ceilings (measured).** FFMA: **58.9 TFLOP/s** at a sustained 2842 MHz (conv1d's
+fma_peak.py; 61.1 theoretical). Bandwidth: 07's `cuda_vec` copy on a 4096² matrix, **803
+GB/s** (FP32) and 796 GB/s (FP16). The memory floor of a 4096² blur, image and output once
+at that bandwidth, is 167 µs (FP32) and 84 µs (FP16).
+
+![Top: latency against K at 4096². The direct kernels climb with K²; cuda_sep_fused sits on
+the memory floor up to K = 15 and stays fastest to K = 31; cuda_sep_2pass is flat at about
+340 µs (FP32) and is fastest at K = 63. Bottom: each point at its own algorithm's intensity
+under the measured roofline.](../figures/k_sweep.svg)
+
+## Answers
+
+1. **`cuda_sep_fused` is the best kernel from K = 3 to 31, and `cuda_sep_2pass` at K = 63.**
+   Fused runs at **174–177 µs in FP32 for K = 3–15**, 96% of the copy ceiling (760–770 GB/s
+   of its 8 B/px minimum traffic): it is on the memory floor, and the filter size is free
+   there. At K = 31 it is still fastest (279 µs against 336 for two-pass). At K = 63 it loses,
+   586 against 421 µs: its halo recompute adds 25% more FMAs (157 against 126 per pixel with
+   its 128-row tile), and that tile's 49 KB of shared memory and 56 registers leave 33%
+   theoretical occupancy against two-pass's 83%.
+2. **With the fused kernel, separable beats every direct kernel from K = 5 in FP32 and from
+   K = 3 in FP16.** In FP32 it ties `triton_direct` at K = 3 (174 against 172 µs), then wins
+   by 1.1× at K = 5, 4.0× at K = 15 and 13× at K = 63 (19× with two-pass); in FP16 by 1.4×
+   already at K = 3. The direct kernels can at best tie it at small K, where
+   both are memory-bound; from K ≈ 9–15 the tile kernel's K² FMAs per pixel, at the 12–18
+   TFLOP/s it sustains, outgrow its traffic. Against the other separable kernels the
+   crossover moves out: `cuda_sep_2pass` (16 B/px) passes the tile kernel only at K = 15, and
+   `triton_sep` passes `triton_direct` at K = 7 (FP32) and 5 (FP16).
+3. **Past the L2, fused and two-pass part ways as the plan predicted.** In the size sweep
+   (K = 15) fused is 1.4× faster than two-pass at 1024² and **1.9–2.0× from 4096²**: it moves
+   8 B/px, two-pass 16, and both run near the copy bandwidth (fused 750–815 GB/s, two-pass
+   about 400 GB/s of logical traffic, i.e. about 800 of actual). Inside the L2 the gap is
+   smaller because two-pass's intermediate partly stays in L2.
+4. **What fixed the fused kernel.** The first version staged the image tile and the
+   intermediate in shared memory (23–97 KB per block) and ran at 17–67% theoretical
+   occupancy; it was the slowest separable kernel from K = 15. Reading the image from global
+   memory (L1) and keeping only the intermediate in shared memory (9–12 KB at K ≤ 15) gives
+   100% occupancy; a taller tile at large K (64 rows for KH ≤ 47, 128 beyond) cuts the halo
+   recompute. Before and after, 4096² µs:
+
+   | | K=3 | K=7 | K=15 | K=31 | K=63 |
+   |---|---:|---:|---:|---:|---:|
+   | FP32 before | 199 | 242 | 377 | 925 | 1,779 |
+   | **FP32 after** | **174** | **174** | **177** | **279** | **586** |
+   | FP16 before | 133 | 174 | 311 | 800 | 1,747 |
+   | **FP16 after** | **77** | **103** | **172** | **285** | **612** |
+   | theoretical occupancy before / after (FP32) | 67 / 100% | 50 / 100% | 33 / 100% | | 17 / 33% |
+
+5. **Triton reproduces the ranking between families but not within them.** `triton_direct`
+   (no windows) beats `cuda_direct` at every K and `cuda_direct_const` up to K = 31, by
+   1.02–1.27× in FP32 (they tie at K = 63), and is close to the copy ceiling at K = 3 (172 µs
+   FP32), but 2–5× behind the tile kernel from K = 7. `triton_sep` matches `cuda_sep_2pass`
+   while both are memory-bound (K ≤ 15; in FP16 it takes 22% less time) and falls behind at
+   K = 31 (1.4×) and 63 (2.1×), where the column pass needs a register window. Triton has no
+   fused variant: without shared memory it would recompute the row pass K times.
+6. **cuDNN is never competitive.** FP32 is erratic (11.7 ms at K = 15, 9.8 ms at K = 31);
+   FP16 runs 1.2 ms at K = 3 and 203 ms at K = 63, 16–332× slower than `cuda_sep_fused`.
+7. **`cuda_sep_2pass_lowp` takes 18–35% less time than two-pass in FP16 at K ≤ 31** for
+   about a third more RMS error (below), but the fused kernel, exact to the contract, is
+   faster still everywhere except K = 63 (366 against 612 µs there).
+8. **At the source's 512² size, overhead dominates.** The separable kernels take 4.7–8.2 µs
+   (fused fastest), the GPU span
+   of one call 26–35 µs (two `cudaMemcpyToSymbolAsync`s and launch gaps of about 3 µs; 9 µs
+   for Triton), and the per-call host factorization adds 50–59 µs: 3.3–4.3× the kernels-only
+   time.
+
+## K sweep (4096²)
+
+| FP32 µs, 4096² | K=3 | K=5 | K=7 | K=9 | K=15 | K=31 | K=63 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `cuda_direct` | 228 | 363 | 679 | 942 | 2,598 | 10,171 | 39,852 |
+| `cuda_direct_const` | 219 | 322 | 583 | 889 | 2,326 | 9,136 | 36,286 |
+| `cuda_direct_tile` | 192 | 189 | 219 | 221 | 700 | 1,815 | 7,834 |
+| `triton_direct` | 172 | 257 | 479 | 774 | 2,103 | 8,926 | 36,580 |
+| `cuda_sep_2pass` | 346 | 344 | 343 | 339 | 336 | 336 | 421 |
+| `cuda_sep_2pass_lowp` | 345 | 344 | 344 | 340 | 336 | 336 | 406 |
+| `cuda_sep_fused` | 174 | 175 | 174 | 175 | 177 | 279 | 586 |
+| `triton_sep` | 338 | 337 | 338 | 338 | 340 | 474 | 884 |
+| `pytorch` | 280 | 228 | 346 | 1,073 | 11,719 | 9,770 | 39,395 |
+| best direct / best separable | **1.0×** | **1.1×** | **1.3×** | **1.3×** | **4.0×** | **6.5×** | **19.3×** |
+
+| FP16 µs, 4096² | K=3 | K=5 | K=7 | K=9 | K=15 | K=31 | K=63 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `cuda_direct` | 206 | 385 | 722 | 1,048 | 2,854 | 11,064 | 43,794 |
+| `cuda_direct_const` | 189 | 340 | 613 | 957 | 2,501 | 9,914 | 39,560 |
+| `cuda_direct_tile` | 129 | 138 | 199 | 201 | 685 | 1,803 | 7,831 |
+| `triton_direct` | 107 | 251 | 471 | 774 | 2,109 | 8,945 | 36,934 |
+| `cuda_sep_2pass` | 282 | 281 | 285 | 274 | 286 | 314 | 406 |
+| `cuda_sep_2pass_lowp` | 190 | 205 | 219 | 177 | 227 | 258 | 366 |
+| `cuda_sep_fused` | 77 | 93 | 103 | 127 | 172 | 285 | 612 |
+| `triton_sep` | 221 | 221 | 220 | 221 | 225 | 392 | 754 |
+| `pytorch` | 1,227 | 1,997 | 3,214 | 4,845 | 12,189 | 49,712 | 203,116 |
+| best direct / best separable | **1.4×** | **1.5×** | **1.9×** | **1.6×** | **4.0×** | **7.0×** | **21.4×** |
+
+Effective bandwidth, logical bytes (image, kernel and output once) over time:
+
+| FP32 GB/s, 4096² | K=3 | K=5 | K=7 | K=9 | K=15 | K=31 | K=63 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| copy `cuda_vec` (ceiling) | 803 | | | | | | |
+| `cuda_direct` | 589 | 370 | 198 | 143 | 52 | 13 | 3 |
+| `cuda_direct_const` | 614 | 417 | 230 | 151 | 58 | 15 | 4 |
+| `cuda_direct_tile` | 699 | 710 | 614 | 609 | 192 | 74 | 17 |
+| `triton_direct` | 779 | 521 | 280 | 173 | 64 | 15 | 4 |
+| `cuda_sep_2pass` | 388 | 390 | 392 | 395 | 399 | 399 | 319 |
+| `cuda_sep_2pass_lowp` | 389 | 391 | 391 | 395 | 399 | 399 | 331 |
+| `cuda_sep_fused` | 770 | 769 | 770 | 766 | 760 | 482 | 229 |
+| `triton_sep` | 397 | 398 | 397 | 397 | 394 | 283 | 152 |
+| `pytorch` | 480 | 589 | 388 | 125 | 11 | 14 | 3 |
+
+| FP16 GB/s, 4096² | K=3 | K=5 | K=7 | K=9 | K=15 | K=31 | K=63 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| copy `cuda_vec` (ceiling) | 796 | | | | | | |
+| `cuda_direct` | 325 | 175 | 93 | 64 | 24 | 6 | 2 |
+| `cuda_direct_const` | 355 | 197 | 110 | 70 | 27 | 7 | 2 |
+| `cuda_direct_tile` | 518 | 487 | 337 | 334 | 98 | 37 | 9 |
+| `triton_direct` | 629 | 267 | 143 | 87 | 32 | 8 | 2 |
+| `cuda_sep_2pass` | 238 | 239 | 235 | 245 | 235 | 214 | 165 |
+| `cuda_sep_2pass_lowp` | 353 | 327 | 306 | 380 | 296 | 261 | 184 |
+| `cuda_sep_fused` | 870 | 724 | 652 | 527 | 389 | 235 | 110 |
+| `triton_sep` | 304 | 303 | 305 | 304 | 299 | 171 | 89 |
+| `pytorch` | 55 | 34 | 21 | 14 | 6 | 1 | 0 |
+
+### Crossover by pair
+
+Direct time over separable time; above 1 the separable kernel is faster.
+
+| dtype | pair (direct time / separable time) | K=3 | K=5 | K=7 | K=9 | K=15 | K=31 | K=63 | separable faster from K |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| FP32 | `cuda_sep_2pass` vs `cuda_direct_tile` | 0.55 | 0.55 | 0.64 | 0.65 | 2.08 | 5.40 | 18.62 | 15 |
+| FP32 | `cuda_sep_fused` vs `cuda_direct_tile` | 1.10 | 1.08 | 1.25 | 1.26 | 3.96 | 6.51 | 13.36 | 3 |
+| FP32 | `cuda_sep_2pass` vs `cuda_direct_const` | 0.63 | 0.94 | 1.70 | 2.62 | 6.92 | 27.16 | 86.25 | 7 |
+| FP32 | `triton_sep` vs `triton_direct` | 0.51 | 0.76 | 1.42 | 2.29 | 6.18 | 18.85 | 41.37 | 7 |
+| FP32 | `cuda_sep_fused` vs `pytorch` | 1.61 | 1.31 | 1.98 | 6.13 | 66.36 | 35.05 | 67.20 | 3 |
+| FP16 | `cuda_sep_2pass` vs `cuda_direct_tile` | 0.46 | 0.49 | 0.70 | 0.74 | 2.39 | 5.75 | 19.29 | 15 |
+| FP16 | `cuda_sep_fused` vs `cuda_direct_tile` | 1.68 | 1.49 | 1.94 | 1.58 | 3.97 | 6.32 | 12.80 | 3 |
+| FP16 | `cuda_sep_2pass` vs `cuda_direct_const` | 0.67 | 1.21 | 2.15 | 3.50 | 8.75 | 31.60 | 97.47 | 5 |
+| FP16 | `triton_sep` vs `triton_direct` | 0.48 | 1.14 | 2.14 | 3.50 | 9.39 | 22.79 | 48.97 | 5 |
+| FP16 | `cuda_sep_fused` vs `pytorch` | 15.90 | 21.55 | 31.23 | 38.02 | 70.67 | 174.35 | 332.06 | 3 |
+
+## Size sweep (K = 15)
+
+![Effective GB/s against logical traffic at K = 15. The copy ceiling peaks inside L2 and
+drops to about 810 GB/s past it; cuda_sep_fused climbs to the copy ceiling, cuda_sep_2pass
+and triton_sep hold about 400 GB/s (FP32).](../figures/size_sweep.svg)
+
+| FP32 GB/s, K=15 | 1024² | 1448² | 1792² | 2048² | 2304² | 2560² | 2896² | 3584² | 4096² | 5792² | 8192² |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| copy `cuda_vec` (ceiling) | 812 | 1372 | 1601 | 2056 | 2110 | 862 | 794 | 800 | 803 | 815 | 817 |
+| `cuda_direct` | 49 | 49 | 51 | 51 | 51 | 51 | 51 | 52 | 51 | 51 | 51 |
+| `cuda_direct_const` | 54 | 55 | 56 | 57 | 57 | 57 | 57 | 58 | 58 | 58 | 58 |
+| `cuda_direct_tile` | 137 | 156 | 177 | 180 | 184 | 186 | 179 | 190 | 191 | 191 | 196 |
+| `triton_direct` | 55 | 86 | 61 | 62 | 63 | 63 | 63 | 63 | 63 | 64 | 64 |
+| `cuda_sep_2pass` | 243 | 311 | 376 | 407 | 418 | 415 | 413 | 402 | 399 | 392 | 405 |
+| `cuda_sep_2pass_lowp` | 243 | 312 | 376 | 407 | 421 | 415 | 414 | 404 | 392 | 392 | 405 |
+| `cuda_sep_fused` | 332 | 499 | 614 | 646 | 709 | 727 | 741 | 741 | 751 | 766 | 814 |
+| `triton_sep` | 260 | 310 | 438 | 469 | 497 | 500 | 486 | 405 | 395 | 400 | 403 |
+| `pytorch` | 11 | 11 | 11 | 11 | 11 | 11 | 11 | 11 | 11 | 11 | 11 |
+| time `cuda_sep_2pass` / `cuda_sep_fused` | 1.37 | 1.60 | 1.63 | 1.59 | 1.70 | 1.75 | 1.79 | 1.84 | 1.88 | 1.95 | 2.01 |
+
+| FP16 GB/s, K=15 | 1024² | 1448² | 1792² | 2048² | 2304² | 2560² | 2896² | 3584² | 4096² | 5792² | 8192² |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| copy `cuda_vec` (ceiling) | 409 | 819 | 1056 | 1372 | 1498 | 1622 | 2052 | 922 | 796 | 807 | 815 |
+| `cuda_direct` | 22 | 22 | 23 | 23 | 23 | 23 | 23 | 23 | 24 | 23 | 23 |
+| `cuda_direct_const` | 24 | 25 | 26 | 26 | 26 | 27 | 26 | 27 | 27 | 27 | 27 |
+| `cuda_direct_tile` | 67 | 78 | 88 | 90 | 93 | 93 | 89 | 97 | 98 | 97 | 100 |
+| `triton_direct` | 27 | 38 | 30 | 31 | 31 | 31 | 31 | 32 | 32 | 32 | 32 |
+| `cuda_sep_2pass` | 118 | 155 | 187 | 203 | 209 | 216 | 215 | 227 | 236 | 228 | 239 |
+| `cuda_sep_2pass_lowp` | 133 | 175 | 221 | 242 | 257 | 267 | 242 | 287 | 294 | 274 | 309 |
+| `cuda_sep_fused` | 165 | 235 | 293 | 310 | 337 | 349 | 361 | 385 | 389 | 397 | 412 |
+| `triton_sep` | 142 | 150 | 247 | 266 | 286 | 296 | 297 | 309 | 287 | 265 | 268 |
+| `pytorch` | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 6 | 6 | 6 | 6 |
+| time `cuda_sep_2pass` / `cuda_sep_fused` | 1.40 | 1.52 | 1.56 | 1.53 | 1.62 | 1.62 | 1.68 | 1.70 | 1.65 | 1.74 | 1.72 |
+
+## Factorization cost
+
+The real per-call path (`api.separable_factors`: copy the kernel back, FP64 SVD on the host,
+copy the factors over) against memoized factors, FP32:
+
+| backend | case | kernels only µs | with per-call factorization µs | overhead µs | slowdown |
+|---|---|---:|---:|---:|---:|
+| `cuda_sep_2pass` | 512², K=7 | 22.2 | 72.2 | 50.0 | 3.3× |
+| `cuda_sep_2pass_lowp` | 512², K=7 | 22.2 | 74.1 | 51.9 | 3.3× |
+| `cuda_sep_fused` | 512², K=7 | 15.7 | 67.9 | 52.1 | 4.3× |
+| `triton_sep` | 512², K=7 | 23.8 | 82.8 | 59.0 | 3.5× |
+| `cuda_sep_2pass` | 4096², K=15 | 336.4 | 400.4 | 64.0 | 1.2× |
+| `cuda_sep_2pass_lowp` | 4096², K=15 | 336.3 | 400.1 | 63.8 | 1.2× |
+| `cuda_sep_fused` | 4096², K=15 | 175.5 | 241.5 | 66.0 | 1.4× |
+| `triton_sep` | 4096², K=15 | 340.4 | 404.2 | 63.8 | 1.2× |
+
+## Precision of the low-precision intermediate
+
+4096², unit-normal image, Gaussian K × K, against FP64 cuDNN on the same inputs. Errors in
+units of u·max|exact| (u = 2⁻¹¹ FP16, 2⁻⁸ BF16):
+
+| dtype | K | backend | max | RMS | outputs differing from `cuda_sep_2pass` |
+|---|---:|---|---:|---:|---:|
+| FP16 | 3 | `cuda_direct_tile` | 0.53 | 0.072 | 4% |
+| FP16 | 3 | `cuda_sep_2pass` | 0.53 | 0.072 | 0% |
+| FP16 | 3 | `cuda_sep_2pass_lowp` | 1.00 | 0.102 | 31% |
+| FP16 | 15 | `cuda_direct_tile` | 0.86 | 0.083 | 29% |
+| FP16 | 15 | `cuda_sep_2pass` | 0.91 | 0.094 | 0% |
+| FP16 | 15 | `cuda_sep_2pass_lowp` | 1.24 | 0.125 | 41% |
+| FP16 | 63 | `cuda_direct_tile` | 0.94 | 0.088 | 41% |
+| FP16 | 63 | `cuda_sep_2pass` | 1.06 | 0.119 | 0% |
+| FP16 | 63 | `cuda_sep_2pass_lowp` | 1.18 | 0.148 | 42% |
+| BF16 | 3 | `cuda_direct_tile` | 0.53 | 0.072 | 1% |
+| BF16 | 3 | `cuda_sep_2pass` | 0.53 | 0.072 | 0% |
+| BF16 | 3 | `cuda_sep_2pass_lowp` | 1.09 | 0.102 | 31% |
+| BF16 | 15 | `cuda_direct_tile` | 0.85 | 0.083 | 39% |
+| BF16 | 15 | `cuda_sep_2pass` | 0.96 | 0.109 | 0% |
+| BF16 | 15 | `cuda_sep_2pass_lowp` | 1.24 | 0.137 | 41% |
+| BF16 | 63 | `cuda_direct_tile` | 0.96 | 0.088 | 41% |
+| BF16 | 63 | `cuda_sep_2pass` | 1.07 | 0.121 | 0% |
+| BF16 | 63 | `cuda_sep_2pass_lowp` | 1.21 | 0.149 | 42% |
+
+`cuda_sep_fused` equals `cuda_sep_2pass` bit for bit in every case, and the tile kernel's
+error statistics are identical to cuDNN's in every case measured here. Full table:
+[precision_summary.json](../benchmarks/precision_summary.json).
+
+## Profiles (ncu, 4096²)
+
+One call per report, caches not flushed ([profiling](profiling.md)). FMAs per output are the
+algorithm's: K² direct, 2K two-pass, K(H + K)/H + K fused with its H-row tile (32, 64 or
+128). The DRAM model is image and output once, plus a write and a read of the intermediate
+for two-pass.
+
+| FP32 K=15, 4096² | µs | kernels | DRAM B/px | model B/px | DRAM / model | L2 read hit % | LSU req / warp-FMA | shared ld wavefr / warp-FMA | FMA pipe % | inst / FMA-pipe inst | Regs | Theor. occ. % | Warps active % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cuda_direct` | 2,717 | 1 | 6.44 | 8 | 0.80 | 76 | 2.013 | 0.000 | 12 | 9.26 | 40 | 100 | 96 |
+| `cuda_direct_const` | 2,432 | 1 | 6.43 | 8 | 0.80 | 76 | 1.013 | 0.000 | 12 | 10.16 | 36 | 100 | 94 |
+| `cuda_direct_tile` | 726 | 1 | 6.31 | 8 | 0.79 | 67 | 0.633 | 0.603 | 30 | 2.65 | 40 | 50 | 49 |
+| `triton_direct` | 2,210 | 1 | 6.10 | 8 | 0.76 | 89 | 1.135 | 0.000 | 8 | 6.30 | 40 | 100 | 97 |
+| `cuda_sep_2pass` | 294 | 2 | 12.04 | 16 | 0.75 | 15 | 0.758 | 0.315 | 12 | 3.59 | 40 | 100 | 94 |
+| `cuda_sep_2pass_lowp` | 294 | 2 | 12.04 | 16 | 0.75 | 15 | 0.758 | 0.315 | 12 | 3.59 | 40 | 100 | 94 |
+| `cuda_sep_fused` | 170 | 1 | 6.33 | 8 | 0.79 | 66 | 0.560 | 0.165 | 26 | 3.47 | 40 | 100 | 97 |
+| `triton_sep` | 279 | 2 | 11.85 | 16 | 0.74 | 44 | 0.775 | 0.000 | 9 | 3.91 | 48 | 83 | 78 |
+
+| FP32 K=63, 4096² | µs | kernels | DRAM B/px | model B/px | DRAM / model | L2 read hit % | LSU req / warp-FMA | shared ld wavefr / warp-FMA | FMA pipe % | inst / FMA-pipe inst | Regs | Theor. occ. % | Warps active % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cuda_direct` | 40,571 | 1 | 6.69 | 8 | 0.84 | 95 | 2.001 | 0.000 | 9 | 11.29 | 40 | 100 | 98 |
+| `cuda_direct_const` | 38,049 | 1 | 6.65 | 8 | 0.83 | 95 | 1.001 | 0.000 | 12 | 9.55 | 36 | 100 | 97 |
+| `cuda_direct_tile` | 8,208 | 1 | 6.40 | 8 | 0.80 | 92 | 0.265 | 0.254 | 36 | 1.96 | 40 | 17 | 17 |
+| `triton_direct` | 38,364 | 1 | 6.44 | 8 | 0.80 | 98 | 1.127 | 0.000 | 8 | 6.37 | 40 | 100 | 97 |
+| `cuda_sep_2pass` | 416 | 2 | 12.77 | 16 | 0.80 | 54 | 0.302 | 0.131 | 27 | 2.64 | 44 | 83 | 72 |
+| `cuda_sep_2pass_lowp` | 417 | 2 | 12.77 | 16 | 0.80 | 54 | 0.302 | 0.131 | 27 | 2.64 | 44 | 83 | 72 |
+| `cuda_sep_fused` | 590 | 1 | 6.30 | 8 | 0.79 | 69 | 0.384 | 0.062 | 23 | 3.08 | 56 | 33 | 33 |
+| `triton_sep` | 920 | 2 | 12.60 | 16 | 0.79 | 67 | 0.756 | 0.000 | 13 | 3.77 | 48 | 83 | 81 |
+
+| FP16 K=15, 4096² | µs | kernels | DRAM B/px | model B/px | DRAM / model | L2 read hit % | LSU req / warp-FMA | shared ld wavefr / warp-FMA | FMA pipe % | inst / FMA-pipe inst | Regs | Theor. occ. % | Warps active % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cuda_direct` | 2,992 | 1 | 1.80 | 4 | 0.45 | 90 | 2.013 | 0.000 | 19 | 5.16 | 40 | 100 | 94 |
+| `cuda_direct_const` | 2,623 | 2 | 1.81 | 4 | 0.45 | 95 | 1.013 | 0.000 | 17 | 6.58 | 35 | 100 | 93 |
+| `cuda_direct_tile` | 712 | 2 | 1.60 | 4 | 0.40 | 92 | 0.633 | 0.603 | 31 | 2.64 | 40 | 50 | 49 |
+| `triton_direct` | 2,205 | 1 | 1.61 | 4 | 0.40 | 95 | 1.126 | 0.000 | 13 | 5.45 | 40 | 100 | 97 |
+| `cuda_sep_2pass` | 281 | 2 | 8.82 | 12 | 0.73 | 26 | 0.758 | 0.314 | 14 | 3.63 | 40 | 100 | 94 |
+| `cuda_sep_2pass_lowp` | 227 | 2 | 4.27 | 8 | 0.53 | 36 | 0.758 | 0.314 | 19 | 3.32 | 46 | 83 | 75 |
+| `cuda_sep_fused` | 173 | 1 | 1.73 | 4 | 0.43 | 83 | 0.560 | 0.163 | 29 | 3.20 | 40 | 100 | 97 |
+| `triton_sep` | 214 | 2 | 8.60 | 12 | 0.72 | 51 | 0.775 | 0.000 | 18 | 3.40 | 47 | 83 | 78 |
+
+Other K: [measured_summary.json](../benchmarks/measured_summary.json) (`profiles`, K = 3, 7,
+15, 63, FP32 and FP16).
+
+- **Requests per FMA:** `cuda_direct` 2.0 and `cuda_direct_const` 1.0 LSU requests per
+  warp-FMA, exactly conv1d's halving; the tile kernel falls from 1.16 (K = 3) to 0.27
+  (K = 63). The fused kernel's row pass now loads the image through L1 (0.56 LSU requests
+  per warp-FMA at K = 15) instead of shared memory, and its shared loads are only the
+  column pass's (0.16 wavefronts per warp-FMA).
+- **Occupancy:** fused runs at 100% theoretical occupancy up to K = 15 (9–12 KB per block)
+  and 33% at K = 63 (49 KB and 56 registers with the 128-row tile), where two-pass runs at
+  83%. The tile kernel's chunked tile reaches 50 KB at K ≥ 33 (17% at K = 63) and still
+  sustains 36% of the FMA pipe, the highest of any kernel.
+- **DRAM against the model:** 0.7–0.8 in FP32 and 0.4–0.5 in FP16 single-kernel captures:
+  with caches not flushed, part of the image is still in L2 from the warm-up call.
+
+### The intermediate across the L2 (FP32, K = 15)
+
+| image | backend | kernel | µs | DRAM read MB | DRAM write MB | L2 read hit % | L2 write hit % |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 1024² | `cuda_sep_2pass` | `gaussian_blur_tile<float, float, 8>` | 14 | 0.0 | 0.0 | 102 | 102 |
+| 1024² | `cuda_sep_2pass` | `column_pass<float, float, 8>` | 9 | 0.0 | 0.0 | 102 | 100 |
+| 1024² | `cuda_sep_fused` | `gaussian_blur_fused<float, 4>` | 14 | 0.0 | 0.0 | 101 | 100 |
+| 1792² | `cuda_sep_2pass` | `gaussian_blur_tile<float, float, 8>` | 36 | 0.0 | 0.0 | 100 | 81 |
+| 1792² | `cuda_sep_2pass` | `column_pass<float, float, 8>` | 23 | 12.7 | 0.0 | 20 | 67 |
+| 1792² | `cuda_sep_fused` | `gaussian_blur_fused<float, 4>` | 33 | 0.0 | 0.0 | 102 | 94 |
+| 2048² | `cuda_sep_2pass` | `gaussian_blur_tile<float, float, 8>` | 44 | 0.0 | 0.0 | 100 | 82 |
+| 2048² | `cuda_sep_2pass` | `column_pass<float, float, 8>` | 30 | 16.8 | 0.0 | 19 | 21 |
+| 2048² | `cuda_sep_fused` | `gaussian_blur_fused<float, 4>` | 42 | 0.0 | 0.0 | 101 | 61 |
+| 2896² | `cuda_sep_2pass` | `gaussian_blur_tile<float, float, 8>` | 92 | 17.1 | 7.7 | 54 | 83 |
+| 2896² | `cuda_sep_2pass` | `column_pass<float, float, 8>` | 58 | 33.6 | 8.0 | 28 | 25 |
+| 2896² | `cuda_sep_fused` | `gaussian_blur_fused<float, 4>` | 85 | 16.8 | 9.4 | 84 | 25 |
+| 4096² | `cuda_sep_2pass` | `gaussian_blur_tile<float, float, 8>` | 173 | 64.6 | 40.9 | 12 | 81 |
+| 4096² | `cuda_sep_2pass` | `column_pass<float, float, 8>` | 123 | 67.1 | 30.0 | 19 | 0 |
+| 4096² | `cuda_sep_fused` | `gaussian_blur_fused<float, 4>` | 170 | 64.6 | 41.2 | 65 | 0 |
+| 8192² | `cuda_sep_2pass` | `gaussian_blur_tile<float, float, 8>` | 663 | 268.5 | 242.4 | 9 | 82 |
+| 8192² | `cuda_sep_2pass` | `column_pass<float, float, 8>` | 616 | 268.6 | 230.1 | 25 | 0 |
+| 8192² | `cuda_sep_fused` | `gaussian_blur_fused<float, 4>` | 665 | 268.9 | 243.4 | 64 | 0 |
+
+From 4096² the column pass reads the whole 67 MB intermediate from DRAM, as the model
+assumes, and at 1024² nothing reaches DRAM. In between (1792², 2048²) the column pass reads
+12.7 and 16.8 MB from DRAM, the size of the intermediate, although it should fit in L2;
+ncu's replay restores memory between metric passes, which may leave L2 in a different state
+from the timed loop, so these two rows are not conclusive. Fused reads only the image and
+writes only the output at every size.
+
+## Launches (nsys, FP32, K = 15, 20 calls)
+
+| backend | case | kernels / call | memcpys / call | kernel µs / call | GPU span µs / call | median gap µs | max gap µs |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `cuda_direct_tile` | s4096, k15 | 1 | 1 | 675.8 | 677.2 | 0.3 | 0.3 |
+| `cuda_direct_tile` | s512, k15 | 1 | 1 | 17.1 | 22.3 | 0.3 | 27.9 |
+| `cuda_sep_2pass` | s4096, k15 | 2 | 2 | 323.1 | 328.1 | 0.3 | 22.7 |
+| `cuda_sep_2pass` | s512, k15 | 2 | 2 | 8.2 | 34.6 | 3.2 | 80.0 |
+| `cuda_sep_2pass_lowp` | s4096, k15 | 2 | 2 | 322.8 | 327.8 | 0.3 | 18.7 |
+| `cuda_sep_2pass_lowp` | s512, k15 | 2 | 2 | 8.2 | 26.2 | 3.1 | 39.5 |
+| `cuda_sep_fused` | s4096, k15 | 1 | 2 | 164.6 | 168.3 | 0.3 | 14.5 |
+| `cuda_sep_fused` | s512, k15 | 1 | 2 | 4.7 | 26.9 | 3.2 | 64.9 |
+| `triton_sep` | s4096, k15 | 2 | 0 | 326.1 | 326.5 | 0.3 | 0.3 |
+| `triton_sep` | s512, k15 | 2 | 0 | 7.1 | 29.8 | 8.9 | 51.2 |
+
+At 4096² every gap is 0.3 µs and launches cost nothing. At 512² the GPU is idle for most of
+each call: kernels take 5–17 µs of a 22–35 µs span. The two "memcpys" per separable call are
+the factor uploads to `__constant__` (one for the tile kernel); Triton passes the factors as
+pointers but pays about 9 µs between its two kernels.
+
+## SASS (FP32 instantiations)
+
+`c[0x3]` is the bank of user `__constant__` data (`c_w`); kernel parameters live in bank 0.
+LDCU loads a weight into a uniform register; LDC loads it into a vector register. When the
+address is the same on every lane, as it is for every `c[0x3]` load here, LDC is still one
+broadcast from the constant cache per warp: the difference is a vector register and the
+uniform datapath, not memory traffic.
+
+| kernel | LDCU c[0x3] (uniform) | LDC c[0x3] (per lane) | LDS | LDG | FFMA | REG | LOCAL (spill) | SHARED |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `column_pass<float, float, 8>` | 8 | 9 | 0 | 32 | 136 | 44 | 0 | 1024 |
+| `gaussian_blur_tile<float, float, 2>` | 28 | 0 | 38 | 7 | 56 | 40 | 0 | 1024 |
+| `gaussian_blur_tile<float, float, 4>` | 18 | 0 | 49 | 7 | 72 | 40 | 0 | 1024 |
+| `gaussian_blur_tile<float, float, 8>` | 12 | 0 | 41 | 7 | 96 | 40 | 0 | 1024 |
+| `gaussian_blur_const<float>` | 15 | 0 | 0 | 15 | 15 | 36 | 0 | 1024 |
+| `gaussian_blur_fused<float, 16>` | 85 | 0 | 302 | 35 | 1040 | 56 | 0 | 1024 |
+| `gaussian_blur_fused<float, 4>` | 49 | 70 | 132 | 47 | 412 | 40 | 0 | 1024 |
+| `gaussian_blur_fused<float, 8>` | 69 | 0 | 158 | 35 | 416 | 40 | 0 | 1024 |
+| `gaussian_blur_direct<float>` | 0 | 0 | 0 | 30 | 15 | 40 | 0 | 1024 |
+
+- `cuda_direct_const`, `cuda_direct_tile` and the 64- and 128-row fused tiles load every
+  weight through LDCU; nothing spills (LOCAL 0 everywhere).
+- The 32-row fused tile (70 LDC) and `column_pass` (9) keep their tap counter in a vector
+  register, because the same counter also forms the per-lane image or intermediate
+  addresses, so the compiler indexes `c[0x3]` with it. Making their control flow uniform
+  (no early return; row-pass groups starting at 0) removed the divergence but not these
+  LDCs; the 32-row tile still runs at the memory floor, so they cost nothing measurable.
+- Every kernel is also instantiated for `double` (`AT_DISPATCH_FLOATING_TYPES_AND2`), which
+  the bindings reject: dead code that only costs compile time.
+
+## Next steps
+
+- At K = 63 the fused kernel loses to two-pass (halo recompute plus 33% occupancy): pick
+  two-pass for KH above about 47 in the `cuda` backend, or widen the fused row pass's
+  register window (kFusedR = 2 now) to cut its LSU traffic and registers.
+- Dispatch over FP32, FP16 and BF16 only.
+- Remeasure the cuDNN accuracy margins in design.md on the GPU (the CPU tables stand; the
+  measurement script was lost).

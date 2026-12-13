@@ -224,6 +224,33 @@ def contract_bound(image, kernel):
     return exact, bound
 
 
+def intermediate_rounding_bound(image, kernel):
+    """Extra error of a two-pass backend that rounds its intermediate to image.dtype
+    (api.RELAXED_BACKENDS), against the factored sum: each t_m = sum_n row[n] x[., n] gains
+    at most u_d |t_m| + eta_d with |t_m| <= (1 + gamma_KW) sum_n |row| |x|, and the column
+    pass weighs those errors by |col[m]|. Zero in FP32 (no rounding) and for kernels
+    separable_factors rejects (they take the direct fallback)."""
+    factors = api.separable_factors(kernel)
+    if factors is None or image.dtype == torch.float32:
+        return 0.0
+    col, row = factors
+    (h, w), (kh, kw) = image.shape, kernel.shape
+    win = windows(image, kh, kw).abs()
+    factored = (win @ torch.outer(col.double(), row.double()).abs().reshape(-1)).view(h, w)
+    info = torch.finfo(image.dtype)
+    u, eta = info.eps / 2, info.smallest_normal * info.eps / 2
+    scale = (1 + u) * (1 + gamma(kh + kw))
+    return scale * (u * factored + eta * col.double().abs().sum().item())
+
+
+def backend_bound(backend, image, kernel):
+    """contract_bound, widened by intermediate_rounding_bound for the relaxed backends."""
+    exact, bound = contract_bound(image, kernel)
+    if backend in api.RELAXED_BACKENDS:
+        bound = bound + intermediate_rounding_bound(image, kernel)
+    return exact, bound
+
+
 def bound_ratio(out, exact, bound):
     return ((out.double().cpu() - exact).abs() / bound).max().item()
 
@@ -249,13 +276,13 @@ def test_matches_oracle(backend, case, dtype):
     """Every backend against the exact result within contract_bound, the check that
     scales with the kernel. With normalized blur kernels the fixed FP16/BF16 tolerances
     cannot see reduced-precision accumulation at small kernels; this bound can (see
-    test_bound_rejects_reduced_precision)."""
+    test_bound_rejects_reduced_precision). The relaxed backends get backend_bound."""
     skip_if_unavailable(backend, api)
     dtype = api.DTYPES[dtype]
     skip_unsupported_dtype(dtype)
     image, kernel = cases.make_inputs(case, Sampler(dtype, device(), seed=8))
     out = call_or_skip(api, backend, (image, kernel))
-    worst = bound_ratio(out, *contract_bound(image, kernel))
+    worst = bound_ratio(out, *backend_bound(backend, image, kernel))
     assert worst <= 1, f"error exceeds the contract bound by {worst:.2f}x"
 
 
@@ -506,13 +533,20 @@ def cuda_extension():
     return extension()
 
 
-def test_cuda_alias_is_direct():
+def test_cuda_alias_is_sep_fused():
+    from problems.gaussian_blur.cuda import implementation
+
     assert dispatch.resolve(api, "cuda") == ("cuda", {})
-    assert api.VARIANTS["cuda_direct"] == ("cuda", {"variant": 0})
-    assert api.VARIANTS["cuda_direct_const"] == ("cuda", {"variant": 1})
+    assert implementation.DEFAULT_VARIANT == api.VARIANTS["cuda_sep_fused"][1]["variant"]
+    names = ["direct", "direct_const", "direct_tile", "sep_2pass", "sep_2pass_lowp", "sep_fused"]
+    for variant, name in enumerate(names):
+        assert api.VARIANTS[f"cuda_{name}"] == ("cuda", {"variant": variant})
+        assert implementation.VARIANT_NAMES[variant] == name
+    assert api.RELAXED_BACKENDS == ("cuda_sep_2pass_lowp",)
 
 
-def test_cuda_const_capacity():
+@pytest.mark.parametrize("backend", ["cuda_direct_const", "cuda_direct_tile"])
+def test_cuda_const_capacity(backend):
     """127 x 129 = 16383 taps fit the 64 KiB __constant__ buffer; 129 x 129 = 16641 do not,
     through the API (ValueError) and the binding (RuntimeError). The kernel is far larger
     than the image, so most taps read padding; checked against the K-scaled contract bound,
@@ -524,17 +558,19 @@ def test_cuda_const_capacity():
     s = Sampler(torch.float32, "cuda", seed=13)
     image = s.randn(9, 11)
     kernel = s.uniform(0.0001, 0.02, 127, 129)
-    out = api.gaussian_blur(image, kernel, backend="cuda_direct_const")
+    out = api.gaussian_blur(image, kernel, backend=backend)
     worst = bound_ratio(out, *contract_bound(image, kernel))
     assert worst <= 1, f"error exceeds the contract bound by {worst:.2f}x"
     big = s.uniform(0.0001, 0.02, 129, 129)
     with pytest.raises(ValueError, match="16384"):
-        api.gaussian_blur(image, big, backend="cuda_direct_const")
+        api.gaussian_blur(image, big, backend=backend)
+    variant = api.VARIANTS[backend][1]["variant"]
     with pytest.raises(RuntimeError, match="16384"):
-        ext.gaussian_blur(image, big, torch.empty_like(image), 1)
+        ext.gaussian_blur(image, big, torch.empty_like(image), variant)
 
 
-def test_cuda_const_reloads_kernel():
+@pytest.mark.parametrize("backend", ["cuda_direct_const", "cuda_direct_tile"])
+def test_cuda_const_reloads_kernel(backend):
     """__constant__ memory persists between calls: each call must upload its own kernel,
     including a smaller one after a larger one and a different shape with the same tap
     count, with no host synchronization in between."""
@@ -548,7 +584,7 @@ def test_cuda_const_reloads_kernel():
         cases.gaussian_2d(7, 5).float().cuda(),
         cases.gaussian_2d(5, 7).float().cuda(),
     ]
-    outs = [api.gaussian_blur(image, k, backend="cuda_direct_const") for k in kernels]
+    outs = [api.gaussian_blur(image, k, backend=backend) for k in kernels]
     rtol, atol = api.TOLERANCES[torch.float32]
     for kernel, out in zip(kernels, outs, strict=True):
         torch.testing.assert_close(out, api.gaussian_blur(image, kernel), rtol=rtol, atol=atol)
@@ -570,11 +606,12 @@ def test_cuda_grid_tails(shape, dtype):
         torch.testing.assert_close(out, api.gaussian_blur(image, kernel), rtol=rtol, atol=atol)
 
 
-@pytest.mark.parametrize("variant", sorted({o["variant"] for _, o in api.VARIANTS.values()}))
+@pytest.mark.parametrize("variant", [0, 1, 2, 3, 4, 5])
 @pytest.mark.parametrize("dtype", api.DTYPES)
 def test_binding_misaligned_output(dtype, variant):
     """The API always allocates an aligned output; through the extension an output one
-    element into its storage must work and leave its neighbours untouched."""
+    element into its storage must work and leave its neighbours untouched. Variants 3-5
+    take the factored kernel through gaussian_blur_separable."""
     ext = cuda_extension()
     dtype = api.DTYPES[dtype]
     skip_unsupported_dtype(dtype)
@@ -582,7 +619,11 @@ def test_binding_misaligned_output(dtype, variant):
     image, kernel = cases.make_inputs(cases._case(h, w, 7, 9), Sampler(dtype, "cuda", seed=12))
     storage = torch.full((h * w + 2,), -7.0, dtype=dtype, device="cuda")
     out = storage[1:-1].view(h, w)
-    ext.gaussian_blur(image, kernel, out, variant)
+    if variant < 3:
+        ext.gaussian_blur(image, kernel, out, variant)
+    else:
+        col, row = (f.cuda() for f in api.separable_factors(kernel))
+        ext.gaussian_blur_separable(image, row, col, out, variant)
     rtol, atol = api.TOLERANCES[dtype]
     torch.testing.assert_close(out, api.gaussian_blur(image, kernel), rtol=rtol, atol=atol)
     assert storage[0].item() == storage[-1].item() == -7.0
@@ -593,8 +634,10 @@ def test_binding_rejects_invalid_arguments():
     image, kernel = torch.zeros(8, 9, device="cuda"), torch.zeros(3, 5, device="cuda")
     out = torch.empty_like(image)
     bad = [
-        (image, kernel, out, 2),  # variant
+        (image, kernel, out, 3),  # variant
         (image, kernel, out, -1),
+        (image, kernel, out, 2, 16),  # reg_outputs
+        (image, kernel, out, 2, 3),
         (image, kernel, torch.empty(8, 8, device="cuda"), 0),  # output shape
         (image, kernel, out.half(), 0),  # output dtype
         (image, kernel.half(), out, 0),  # kernel dtype
@@ -611,10 +654,233 @@ def test_binding_rejects_invalid_arguments():
             ext.gaussian_blur(*args)
 
 
+def test_separable_binding_rejects_invalid_arguments():
+    ext = cuda_extension()
+    image = torch.zeros(8, 9, device="cuda")
+    row, col = torch.zeros(5, device="cuda"), torch.zeros(3, device="cuda")
+    out = torch.empty_like(image)
+    bad = [
+        (image, row, col, out, 2),  # variant: the direct ones use gaussian_blur
+        (image, row, col, out, 6),
+        (image, torch.zeros(4, device="cuda"), col, out, 5),  # even KW
+        (image, row, torch.zeros(2, device="cuda"), out, 5),  # even KH
+        (image, row.half(), col, out, 5),  # factors are FP32 for every image dtype
+        (image, row, col.cpu(), out, 5),
+        (image, row.view(1, 5), col, out, 5),  # 2-D factor
+        (image, torch.zeros(10, device="cuda")[::2], col, out, 5),  # non-contiguous
+        (image, row, col, torch.empty(8, 8, device="cuda"), 5),  # output shape
+        (image, row, col, out.half(), 5),  # output dtype
+        (image.double(), row, col, out.double(), 5),
+        (image, row, col, image, 5),  # output aliases the image
+        (image.view(-1)[:5].clone(), row, col, out.view(-1)[:5], 5),  # 1-D image
+    ]
+    for args in bad:
+        with pytest.raises(RuntimeError):
+            ext.gaussian_blur_separable(*args)
+    with pytest.raises(RuntimeError, match="16384"):  # KH + KW past the __constant__ buffer
+        big = torch.zeros(16385, device="cuda")
+        ext.gaussian_blur_separable(image, big, col, out, 5)
+
+
 def test_cuda_rejects_invalid_variant():
     skip_if_unavailable("cuda")
     from problems.gaussian_blur.cuda.implementation import gaussian_blur
 
     image, kernel = torch.zeros(8, 9, device="cuda"), torch.zeros(3, 3, device="cuda")
-    with pytest.raises(ValueError):
-        gaussian_blur(image, kernel, variant=2)
+    for variant in (-1, 6):
+        with pytest.raises(ValueError):
+            gaussian_blur(image, kernel, variant=variant)
+
+
+@pytest.mark.parametrize(
+    "k", [(31, 31), (1, 33), (33, 1), (33, 33), (1, 65), (65, 1), (33, 97)], ids=str
+)
+@pytest.mark.parametrize("dtype", api.DTYPES)
+def test_cuda_tile_chunk_boundaries(dtype, k):
+    """cuda_direct_tile walks the kernel in TILE_CHUNK x TILE_CHUNK chunks, restaging the
+    tile and halo for each: one tap below a chunk, one past it along each axis and both
+    (kernel sides are odd, so exactly 32 cannot occur), a 1-D kernel
+    spanning three chunks along each axis, and a partial chunk in both. 33 x 97 = 3201 taps
+    outgrow the fixed FP32 tolerance, so every case is checked against the contract bound.
+    The image leaves partial blocks in both axes; their idle threads must still stage the
+    tile and reach the barriers."""
+    from problems.gaussian_blur.cuda.implementation import TILE_CHUNK
+
+    assert TILE_CHUNK == 32
+    skip_if_unavailable("cuda")
+    dtype = api.DTYPES[dtype]
+    skip_unsupported_dtype(dtype)
+    kh, kw = k
+    s = Sampler(dtype, "cuda", seed=15)
+    image, kernel = s.randn(37, 301), s.uniform(0.0001, 0.02, kh, kw)
+    out = api.gaussian_blur(image, kernel, backend="cuda_direct_tile")
+    worst = bound_ratio(out, *contract_bound(image, kernel))
+    assert worst <= 1, f"error exceeds the contract bound by {worst:.2f}x"
+
+
+@pytest.mark.parametrize("kw", [1, 3, 5, 7, 9, 15, 17, 21], ids=lambda k: f"kw={k}")
+@pytest.mark.parametrize("r", [2, 4, 8], ids=lambda r: f"R={r}")
+def test_cuda_tile_reg_outputs(r, kw):
+    """Every compiled R, with kernel rows shorter than R and one tap either side of R and 2R
+    (kernel sides are odd, R is even), so the window's group loop runs zero, one and
+    several times with and without the leftover loop, and widths around the 32 R-column
+    block: one block, one column past it, and several blocks with a partial last."""
+    skip_if_unavailable("cuda")
+    s = Sampler(torch.float32, "cuda", seed=16)
+    kernel = s.uniform(0.0001, 0.02, 5, kw)
+    rtol, atol = api.TOLERANCES[torch.float32]
+    for w in (1, 32 * r, 32 * r + 1, 5 * 32 * r - 3):
+        image = s.randn(19, w)
+        out = api.gaussian_blur(image, kernel, backend="cuda_direct_tile", reg_outputs=r)
+        torch.testing.assert_close(out, api.gaussian_blur(image, kernel), rtol=rtol, atol=atol)
+
+
+def test_cuda_rejects_invalid_reg_outputs():
+    skip_if_unavailable("cuda")
+    image, kernel = torch.zeros(8, 9, device="cuda"), torch.zeros(3, 3, device="cuda")
+    for options in [
+        {"backend": "cuda_direct_tile", "reg_outputs": 16},
+        {"backend": "cuda_direct_tile", "reg_outputs": 3},
+        {"backend": "cuda_direct", "reg_outputs": 4},  # R applies to the tile only
+        {"backend": "cuda_direct_const", "reg_outputs": 2},
+    ]:
+        with pytest.raises(ValueError):
+            api.gaussian_blur(image, kernel, **options)
+
+
+SEPARABLE_BACKENDS = ["cuda_sep_2pass", "cuda_sep_2pass_lowp", "cuda_sep_fused"]
+# Gaussian kernels from 1 x 1 to past a tile chunk along each axis, and two tall ones. The
+# fused kernel's tile is 32, 64 or 128 rows (KH <= 15, <= 47, larger) and its shared memory is
+# the intermediate, (rows + KH) x 64 floats: 255 x 3 (98 KB) still runs fused, 511 x 1
+# (164 KB, over every GPU's per-block limit) runs variant 3.
+SEPARABLE_KERNELS = [(1, 1), (3, 3), (21, 21), (1, 65), (65, 1), (33, 97), (255, 3), (511, 1)]
+
+
+@pytest.mark.parametrize("k", SEPARABLE_KERNELS, ids=str)
+@pytest.mark.parametrize("dtype", api.DTYPES)
+def test_cuda_sep_variants_agree(dtype, k):
+    """Both passes sum each output in the same order (n, then m) with an FP32 intermediate,
+    so cuda_sep_fused and cuda_sep_2pass agree bit for bit, whichever path variant 5 takes;
+    in FP32 the lowp intermediate rounds nothing, so it agrees too. All three stay within
+    their bounds against the exact result (cuda_sep_2pass_lowp: widened by its rounding)."""
+    skip_if_unavailable("cuda")
+    dtype = api.DTYPES[dtype]
+    skip_unsupported_dtype(dtype)
+    kh, kw = k
+    s = Sampler(dtype, "cuda", seed=17)
+    image = s.randn(37, 301)
+    kernel = cases.gaussian_2d(kh, kw).to(dtype).cuda()
+    outs = {b: api.gaussian_blur(image, kernel, backend=b) for b in SEPARABLE_BACKENDS}
+    assert torch.equal(outs["cuda_sep_fused"], outs["cuda_sep_2pass"])
+    if dtype == torch.float32:
+        assert torch.equal(outs["cuda_sep_2pass_lowp"], outs["cuda_sep_2pass"])
+    for backend, out in outs.items():
+        worst = bound_ratio(out, *backend_bound(backend, image, kernel))
+        assert worst <= 1, f"{backend}: error exceeds its bound by {worst:.2f}x"
+
+
+@pytest.mark.parametrize("kh", [7, 33, 65], ids=lambda k: f"kh={k}")
+@pytest.mark.parametrize(
+    "shape", [(1, 1), (31, 63), (33, 65), (64, 64), (129, 191), (300, 129)], ids=str
+)
+@pytest.mark.parametrize("dtype", api.DTYPES)
+def test_cuda_sep_grid_tails(dtype, shape, kh):
+    """The fused kernel's 32-, 64- and 128-row tiles (KH = 7, 33, 65) by 64 columns and the
+    column pass's 64 x 32 block: one short, exact and one past in both axes, and several
+    blocks with partial last ones. Rows of the vertical halo outside the image must be
+    zero, so the windows reach past every border."""
+    skip_if_unavailable("cuda")
+    dtype = api.DTYPES[dtype]
+    skip_unsupported_dtype(dtype)
+    h, w = shape
+    image, kernel = cases.make_inputs(cases._case(h, w, kh, 9), Sampler(dtype, "cuda", seed=18))
+    rtol, atol = api.TOLERANCES[dtype]
+    for backend in SEPARABLE_BACKENDS:
+        out = api.gaussian_blur(image, kernel, backend=backend)
+        torch.testing.assert_close(out, api.gaussian_blur(image, kernel), rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("backend", [*SEPARABLE_BACKENDS, "cuda"])
+def test_cuda_sep_falls_back_to_direct(backend):
+    """A kernel separable_factors rejects runs cuda_direct_tile, bit for bit; a separable
+    one whose factors overflow __constant__ (KH + KW > 16384) runs cuda_direct (it has
+    more than 16384 taps too)."""
+    skip_if_unavailable("cuda")
+    s = Sampler(torch.float32, "cuda", seed=19)
+    image = s.randn(67, 131)
+    for kernel in [s.uniform(0.0001, 0.02, 7, 7), s.uniform(0.0001, 0.02, 21, 21)]:
+        assert api.separable_factors(kernel) is None
+        expected = api.gaussian_blur(image, kernel, backend="cuda_direct_tile")
+        assert torch.equal(api.gaussian_blur(image, kernel, backend=backend), expected)
+    small, kernel = image[:3, :5].contiguous(), cases.gaussian_2d(1, 16385).float().cuda()
+    expected = api.gaussian_blur(small, kernel, backend="cuda_direct")
+    assert torch.equal(api.gaussian_blur(small, kernel, backend=backend), expected)
+
+
+def test_cuda_sep_reloads_factors():
+    """Factors share c_w with the direct kernels' weights: back-to-back calls alternating
+    separable, direct-const and differently shaped kernels, with no synchronization in
+    between, each read their own taps."""
+    skip_if_unavailable("cuda")
+    s = Sampler(torch.float32, "cuda", seed=20)
+    image = s.randn(67, 131)
+    calls = [
+        ("cuda_sep_fused", cases.gaussian_2d(21, 21).float().cuda()),
+        ("cuda_direct_const", s.uniform(0.0001, 0.02, 21, 21)),
+        ("cuda_sep_2pass", cases.gaussian_2d(3, 7).float().cuda()),
+        ("cuda_sep_fused", cases.gaussian_2d(7, 3).float().cuda()),
+        ("cuda_direct_tile", s.uniform(0.0001, 0.02, 5, 5)),
+        ("cuda_sep_2pass_lowp", cases.gaussian_2d(9, 9).float().cuda()),
+    ]
+    outs = [api.gaussian_blur(image, k, backend=b) for b, k in calls]
+    rtol, atol = api.TOLERANCES[torch.float32]
+    for (_, kernel), out in zip(calls, outs, strict=True):
+        torch.testing.assert_close(out, api.gaussian_blur(image, kernel), rtol=rtol, atol=atol)
+
+
+# --- Triton ---------------------------------------------------------------------------
+
+
+def test_triton_alias_is_sep():
+    assert dispatch.resolve(api, "triton") == ("triton", {})
+    assert api.VARIANTS["triton_direct"] == ("triton", {"variant": "direct"})
+    assert api.VARIANTS["triton_sep"] == ("triton", {"variant": "sep"})
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"block_h": 1, "block_w": 32, "num_warps": 1},  # one row, one warp
+        {"block_h": 32, "block_w": 1, "num_warps": 1},  # one column: lanes along y
+        {"block_h": 8, "block_w": 128},
+        {"block_h": 64, "block_w": 128, "num_warps": 8},  # the MAX_TILE limit
+    ],
+    ids=str,
+)
+@pytest.mark.parametrize("backend", ["triton_direct", "triton_sep"])
+def test_triton_tile_shapes(backend, options):
+    """Degenerate and large tiles, on an image leaving partial programs in both axes, with
+    a separable 21 x 21 kernel and the source's random 7 x 7 (triton_sep's direct
+    fallback), against the contract bound."""
+    skip_if_unavailable(backend, api)
+    s = Sampler(torch.float32, device(), seed=21)
+    image = s.randn(37, 131)
+    for kernel in [cases.gaussian_2d(21, 21).float().to(device()), s.uniform(0.0001, 0.02, 7, 7)]:
+        out = api.gaussian_blur(image, kernel, backend=backend, **options)
+        worst = bound_ratio(out, *contract_bound(image, kernel))
+        assert worst <= 1, f"error exceeds the contract bound by {worst:.2f}x"
+
+
+def test_triton_rejects_invalid_options():
+    skip_if_unavailable("triton", api)
+    image, kernel = torch.zeros(8, 9, device="cuda"), torch.zeros(3, 3, device="cuda")
+    for options in [
+        {"variant": "fused"},
+        {"block_h": 0},
+        {"block_w": 48},
+        {"block_h": 2.0},
+        {"block_h": 128, "block_w": 128},  # past MAX_TILE
+        {"num_warps": 3},
+    ]:
+        with pytest.raises(ValueError):
+            api.gaussian_blur(image, kernel, backend="triton", **options)

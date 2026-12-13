@@ -19,7 +19,9 @@ not mutated.
 The kernel is any 2-D array: the source calls it Gaussian, but its performance case is a
 uniform random, non-separable kernel. A backend may run two 1-D passes only when
 `separable_factors` accepts the kernel, and it must keep the intermediate in FP32, so the
-output is still rounded once.
+output is still rounded once. cuda_sep_2pass_lowp, which stores its intermediate in the input
+dtype, is the one labelled exception (RELAXED_BACKENDS): an experiment measuring what that
+rounding costs, held to the fixed TOLERANCES and to a bound widened by it, not the contract.
 """
 
 import sys
@@ -34,8 +36,27 @@ VARIANTS = {
     "cuda_direct": ("cuda", {"variant": 0}),
     # The same, with the kernel staged as FP32 in __constant__ memory (KH * KW <= 16384).
     "cuda_direct_const": ("cuda", {"variant": 1}),
+    # A shared tile plus 2-D halo, 8 outputs per thread from a register window along x,
+    # weights in __constant__ (KH * KW <= 16384).
+    "cuda_direct_tile": ("cuda", {"variant": 2}),
+    # Separable variants. Each runs only for kernels separable_factors accepts and falls
+    # back to cuda_direct_tile (cuda_direct past 16384 taps) for the rest.
+    # Row pass -> FP32 intermediate in global memory -> column pass.
+    "cuda_sep_2pass": ("cuda", {"variant": 3}),
+    # The same with the intermediate stored in the input dtype (relaxed, see above).
+    "cuda_sep_2pass_lowp": ("cuda", {"variant": 4}),
+    # One kernel: row pass over the tile and its vertical halo into shared memory, then the
+    # column pass. No intermediate traffic.
+    "cuda_sep_fused": ("cuda", {"variant": 5}),
+    # 2-D output tiles with explicit block shapes, no shared memory or register windows:
+    # does Triton reproduce the CUDA ranking without them?
+    "triton_direct": ("triton", {"variant": "direct"}),
+    # Row pass -> FP32 intermediate -> column pass, direct fallback as above.
+    "triton_sep": ("triton", {"variant": "sep"}),
 }
-# `cuda` is cuda_direct until a faster kernel valid for every kernel exists.
+# Backends allowed to round the separable intermediate to the input dtype.
+RELAXED_BACKENDS = ("cuda_sep_2pass_lowp",)
+# `cuda` is cuda_sep_fused and `triton` is triton_sep, each with its direct fallback.
 BACKENDS = ("pytorch", *VARIANTS, "cuda", "triton", "jax")
 DTYPES = {
     "fp32": torch.float32,

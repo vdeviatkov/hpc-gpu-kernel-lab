@@ -44,7 +44,7 @@ This is retained as a distinct algorithmic experiment: separability can save ari
 
 - [x] PyTorch correctness reference and meaningful baseline
 - [x] CUDA straightforward baseline (`cuda_direct`)
-- [x] CUDA named optimization variants (const, tile, two-pass, two-pass lowp, fused)
+- [x] CUDA named optimization variants (const, tile, two-pass, two-pass lowp, fused, cluster, persistent)
 - [x] Triton implementation with explicit tile/warp choices (`triton_direct`, `triton_sep`)
 - [ ] JAX/XLA comparison with compilation separated from execution
 
@@ -60,7 +60,7 @@ gaussian_blur/
     api.py      public entry point, contract, separability test
     cases.py    test and benchmark inputs, bytes and FLOPs
     pytorch/    F.conv2d reference (TF32 off)
-    cuda/       kernels.cu, bindings.cpp, implementation.py: six variants
+    cuda/       kernels.cu, bindings.cpp, implementation.py: eight variants
     triton/     Triton kernels: direct and two-pass separable, 2-D tiles
     jax/        JAX baseline (stub)
     tests/      test_gaussian_blur.py
@@ -113,11 +113,18 @@ Separate source conformance from broader shape/dtype experiments. Use the
 
 ## Status
 
-🟨 **In Progress.** Contract, reference and correctness suite, six CUDA variants and two
+🟨 **In Progress.** Contract, reference and correctness suite, eight CUDA variants and two
 Triton variants, benchmarked and profiled on the RTX 5080: [results](docs/results.md)
 ([benchmarking](docs/benchmarking.md), [profiling](docs/profiling.md)). At 4096² the fused
 separable kernel runs on the memory floor up to K = 15 and is fastest to K = 31; the
-two-pass kernel is fastest at K = 63. JAX is not implemented.
+two-pass kernel is fastest at K = 63. The opt-in
+[`cuda_sep_cluster`](docs/design.md#3-sharing-the-vertical-halo-inside-a-cluster)
+shares halo rows between two blocks. See the
+[cluster measurements](docs/results.md#cluster-comparison).
+[`cuda_sep_persistent`](docs/design.md#4-a-persistent-strip-with-no-repeated-horizontal-work)
+keeps the overlap as the cluster advances down a full image strip.
+See the [persistent measurements](docs/results.md#persistent-strip-comparison).
+JAX is not implemented.
 
 Follow the [optimization methodology](../../docs/methodology.md). When work
 begins, add evidence and update the [roadmap status](../../README.md#roadmap).

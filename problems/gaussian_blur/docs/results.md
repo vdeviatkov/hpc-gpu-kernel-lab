@@ -378,3 +378,111 @@ uniform datapath, not memory traffic.
 - Dispatch over FP32, FP16 and BF16 only.
 - Remeasure the cuDNN accuracy margins in design.md on the GPU (the CPU tables stand; the
   measurement script was lost).
+
+## Cluster comparison
+
+On 2026-12-16 the [two-block cluster](design.md#3-sharing-the-vertical-halo-inside-a-cluster)
+removed duplicate horizontal work at each pair's internal boundary. At K = 63 it took
+5.2% less time than ordinary fusion in FP16 and 9.1% more in FP32. Two-pass was
+faster than both at K = 63. The default stays `cuda_sep_fused`.
+
+These are fresh runs of all three backends on cuda.0 (RTX 5080, SM120, driver
+615.71.09, Linux 7.0.0-44, CUDA toolkit 13.4.92, PyTorch 2.14.1+cu130,
+`-O3 -lineinfo`). Each cell is the median of three run medians in µs for a 4096²
+image and separable K × K Gaussian. Each run used 25 warm-ups and 100 CUDA-event
+samples with reused inputs, cached factors, weight uploads and output allocation.
+The [reproduction commands](benchmarking.md#cluster-comparison) use the lab runner
+and check each case against PyTorch. Raw samples and Nsight reports are kept locally
+under `artifacts/gaussian_blur/cluster/`.
+
+| Dtype and backend | K=3 | K=5 | K=7 | K=9 | K=15 | K=31 | K=63 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| FP32 cluster | 210.0 | 217.7 | 223.8 | 215.5 | 255.1 | 371.2 | 637.1 |
+| FP32 fused | 173.1 | 174.5 | 174.5 | 174.5 | 176.4 | 275.8 | 584.1 |
+| FP32 two-pass | 345.4 | 344.4 | 341.5 | 339.4 | 336.1 | 336.2 | 403.1 |
+| FP16 cluster | 143.8 | 152.0 | 166.3 | 182.4 | 220.9 | 334.6 | 582.1 |
+| FP16 fused | 81.3 | 93.6 | 103.9 | 127.0 | 170.2 | 283.9 | 613.7 |
+| FP16 two-pass | 279.9 | 280.1 | 284.2 | 271.2 | 283.0 | 311.7 | 398.6 |
+
+**Why the FP32 arithmetic savings did not translate into a speedup.** Nsight Compute
+2026.3.1 confirmed a 1 × 2 × 1 launch of `gaussian_blur_cluster` at K = 63.
+Both kernels produced 128 × 64 pixels per block. The ordinary fused loop rounds
+191 staged rows up to 192 rows of arithmetic per block when its last warp group
+executes. The pair computes 318 rows across two blocks. The profile agrees with
+the predicted 10.3% reduction in total FFMA instructions.
+
+| FP32, K=63, one profiled call | Fused | Cluster |
+|---|---:|---:|
+| Executed FP32 FMAs | 2,642,411,520 | 2,369,912,832 |
+| FMAs per output | 157.50 | 141.26 |
+| Registers per thread | 56 | 56 |
+| Dynamic shared memory per block (bytes) | 48,896 | 48,640 |
+| Achieved occupancy | 32.55% | 32.77% |
+| Barrier stalls per active issue (Nsight ratio) | 0.092 | 0.460 |
+
+The remote stores and cluster barriers add work. The barrier ratio rose about 5×
+while occupancy stayed similar. This is consistent with synchronization overhead,
+though the counters do not isolate the cost of the stores or explain the FP16 result.
+An earlier four-block version with 64 rows per block executed the same number of
+FMAs at K = 63 but took 880.3 µs in FP32, with a barrier ratio of 2.084.
+The tile height and cluster size changed together, so the comparison cannot
+attribute the difference to either parameter alone.
+
+**Checks.** The GPU suite passed 1,530 tests with 100 JAX skips. Memcheck, racecheck,
+synccheck and initcheck each passed all 12 cluster boundary tests with zero errors
+or hazards. They compare against FP32-intermediate two-pass using signed, asymmetric
+factors on a non-default stream, including the KH = 65 limit and KH = 67 fallback.
+The same 12 tests passed on the RTX 5080 using an `8.6+PTX` build to exercise the
+older-code fallback. A physical pre-SM90 GPU was not tested.
+
+## Persistent strip comparison
+
+**The persistent kernel eliminated all repeated horizontal FMAs.** Nsight Compute
+confirmed 2,113,929,216 FP32 FMAs on a 4096² image at K = 63. That is exactly
+126 per output, equal to the two-pass count. The [persistent strip](design.md#4-a-persistent-strip-with-no-repeated-horizontal-work)
+uses one launch and no global intermediate. It took 817.6 µs in FP32, about twice
+the 404.9 µs for two-pass. It remains an opt-in experiment.
+
+Fresh runs on 2026-12-16 used the RTX 5080 and the same toolchain and timing
+protocol as the [cluster comparison](#cluster-comparison). Times are µs per
+4096² Gaussian blur, median of three run medians, 25 warm-ups and 100 CUDA-event
+samples per run. The runner includes output allocation and factor uploads, with
+factors cached. All timed cases passed the PyTorch check. See the
+[commands](benchmarking.md#persistent-strip-comparison). Raw samples, sanitizer logs and
+Nsight reports are stored locally under `artifacts/gaussian_blur/persistent/`.
+
+| Dtype and backend | K=3 | K=5 | K=7 | K=9 | K=15 | K=31 | K=63 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| FP32 persistent | 270.7 | 293.9 | 305.6 | 297.4 | 389.6 | 532.1 | 817.6 |
+| FP32 cluster | 209.7 | 219.7 | 222.1 | 215.5 | 254.5 | 372.3 | 636.4 |
+| FP32 fused | 174.3 | 174.6 | 174.5 | 174.4 | 176.5 | 274.8 | 583.0 |
+| FP32 two-pass | 342.6 | 341.4 | 341.6 | 338.2 | 337.1 | 336.4 | 404.9 |
+| FP16 persistent | 219.8 | 239.2 | 264.7 | 285.3 | 371.2 | 514.4 | 781.6 |
+| FP16 cluster | 142.8 | 151.9 | 180.7 | 186.8 | 227.9 | 336.0 | 580.2 |
+| FP16 fused | 83.5 | 95.6 | 103.6 | 125.3 | 171.3 | 283.2 | 627.0 |
+| FP16 two-pass | 280.0 | 280.9 | 283.9 | 270.6 | 283.1 | 310.6 | 398.9 |
+
+| FP32, K=63 | FMAs/pixel | Grid blocks | Achieved occupancy | Barrier stall ratio |
+|---|---:|---:|---:|---:|
+| Fused | 157.50 | 2,048 | 32.56% | 0.099 |
+| Cluster | 141.26 | 2,048 | 32.75% | 0.483 |
+| Persistent | 126 | 256 | 26.41% | 0.746 |
+| Two-pass (row / column) | 63 / 63 | 8,192 / 8,192 | 95.23% / 72.30% | 1.670 / 0 |
+
+The persistent launch had 128 clusters and 16 steps per cluster. Every pair
+synchronized 32 times. It used 64 registers per thread and 32 KiB of shared
+memory per block. Compared with independent clusters, it exposed fewer blocks
+to the scheduler and had a higher barrier stall ratio. These observations are
+consistent with limited parallelism and synchronization overhead. They do not
+isolate the cost of each mechanism.
+
+A 64-row version took 965.1 µs in FP32 and 922.2 µs in FP16 at K = 63 with the
+same FP32 FMA count. Doubling the tile height halved the number of synchronization
+rounds and improved both times. It also doubled the vertical register window
+and shared storage, so multiple factors changed together.
+
+The GPU suite passed 1,655 tests with 100 JAX skips. All 21 ring tests passed
+under memcheck, racecheck, synccheck and initcheck with zero errors or hazards.
+They cover both slot parities, repeated wraps, asymmetric factors, non-default
+streams, tails, KH = 129 and the KH = 131 fallback. An 8.6+PTX build passed
+the same tests on the RTX 5080. No physical pre-SM90 device was tested.

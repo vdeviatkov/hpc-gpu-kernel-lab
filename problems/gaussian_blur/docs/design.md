@@ -217,3 +217,79 @@ above 1 fails):
 Exact checks need no tolerance: `test_reference_contract` uses small-integer data, so FP32
 partial sums are exact and the result must equal the oracle bit for bit, and
 `test_source_examples` reproduces example 1 exactly (dyadic kernel).
+
+## 3. Sharing the vertical halo inside a cluster
+
+Select `backend="cuda_sep_cluster"` for the distributed shared memory experiment.
+Two 32 × 8 thread blocks form a 1 × 2 × 1 cluster. Each produces 128 × 64 output
+pixels. The launch rounds the grid height up to a whole pair. Even a block entirely
+outside the image participates in both barriers and supplies zero-padded rows.
+
+With radius `r = KH // 2`, the first block needs horizontal results for rows
+`[-r, 128+r)` relative to the pair's first output. The second needs
+`[128-r, 256+r)`. Ownership at KH = 63 is shown below, with inclusive indices.
+
+| Horizontal rows | Computed by | Used by |
+|---|---|---|
+| −31…96 | upper block | upper block |
+| 97…127 | upper block | both blocks |
+| 128…158 | lower block | both blocks |
+| 159…286 | lower block | lower block |
+
+The blocks walk away from the seam, sending the shared rows first. After the first
+`cluster.sync()`, each producer writes its own FP32 result locally and, for the
+shared rows, directly into the corresponding slot of its peer via
+[`cluster.map_shared_rank()`](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/device-callable-apis.html).
+Each slot has one writer. The second cluster barrier completes all remote stores
+before either block starts the column pass. All subsequent reads are local, so
+the existing vertical register window and summation order are unchanged.
+
+For a full pair this requires `256 + KH - 1` horizontal rows. Independent
+128-row tiles need `256 + 2*(KH - 1)` mathematically. At KH = 63 that saves
+62 of 380 rows. Neighboring clusters still recompute their outer halos. Both
+blocks still reserve the full local intermediate, `(128 + KH - 1) * 64` floats.
+The tradeoff is fewer horizontal FMAs against remote stores and two cluster barriers.
+
+The cluster path requires CUDA 12+, a device image compiled for SM90 or higher,
+cluster launch support, capacity for two blocks and KH ≤ 65 (48 KiB per block).
+Otherwise variant 6 follows the ordinary fused path, including its two-pass
+fallback for oversized intermediates. Nonseparable kernels retain the direct
+fallback. Verify the launched kernel name when profiling on another device.
+
+## 4. A persistent strip with no repeated horizontal work
+
+Select `backend="cuda_sep_persistent"` for variant 7. Each 1 × 2 × 1 cluster
+owns 32 output columns for the full image height. The horizontal filter reads
+neighboring input columns as needed. Each output column has just one owner, so
+strips never need to exchange filtered values with other clusters.
+
+Each 32 × 8 block keeps two 128 × 32 FP32 slots in shared memory (32 KiB total).
+Let `r = KH // 2` and `S = KH - 1`. For a tile starting at output row `t`,
+the column pass reads the last S rows of the old slot, representing
+`[t-r, t+r)`, then 128 new rows in the fresh slot, representing
+`[t+r, t+128+r)`. The first block primes the initial prefix once. Outside
+the image the kernel writes zero directly, skipping horizontal FMAs.
+
+| Step | Output rows | First block | Second block | Old → fresh slot |
+|---|---|---|---|---|
+| 0 | 0–255 | 0 | 1 | 0 → 1 |
+| 1 | 256–511 | 1 | 0 | 1 → 0 |
+| 2 | 512–767 | 0 | 1 | 0 → 1 |
+
+At each step the first block also pushes the last S new rows to the second
+block's old slot via `cluster.map_shared_rank()`. The second block keeps its
+own last S rows and becomes the first block in the next step. This role swap
+retains the next prefix locally, without copying or recomputing it. A cluster
+barrier before the writes protects any previous readers. A second barrier
+publishes all writes before the column windows read their local rings.
+Both blocks participate even when the last tile has no valid output rows.
+
+The valid horizontal rows consist of the initial prefix followed by successive
+disjoint 128-row intervals. Each valid pixel gets KW horizontal and KH vertical
+FMAs. The last odd column and partial 16-row groups use scalar loops.
+There is no global intermediate. With only `ceil(W/32)` clusters, the amount of
+parallel work depends on width alone. The cluster synchronizes twice per 256
+rows. These costs can outweigh the arithmetic savings.
+
+The ring requires KH ≤ 129. Larger filters or unavailable cluster support use
+FP32 two-pass. Rejected factorizations retain the existing direct fallback.

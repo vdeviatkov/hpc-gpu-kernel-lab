@@ -48,6 +48,10 @@ VARIANTS = {
     # One kernel: row pass over the tile and its vertical halo into shared memory, then the
     # column pass. No intermediate traffic.
     "cuda_sep_fused": ("cuda", {"variant": 5}),
+    # Two vertically adjacent blocks share row-pass results through distributed shared memory.
+    "cuda_sep_cluster": ("cuda", {"variant": 6}),
+    # A persistent pair keeps the previous vertical overlap in a ring for the next step.
+    "cuda_sep_persistent": ("cuda", {"variant": 7}),
     # 2-D output tiles with explicit block shapes, no shared memory or register windows:
     # does Triton reproduce the CUDA ranking without them?
     "triton_direct": ("triton", {"variant": "direct"}),

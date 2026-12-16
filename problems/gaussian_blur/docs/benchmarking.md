@@ -64,3 +64,65 @@ intermediate (`precision_summary.json`).
   samples, plus the two-pass intermediate during a call.
 - Kernels are Gaussians, so the separable backends take their separable path; the direct
   kernels' time does not depend on the kernel's values.
+
+## Cluster comparison
+
+The separate cluster experiment uses the same cached factors and K sweep as the
+original study. Run from the repository root in the CUDA environment.
+
+```bash
+python -m pytest -q problems/gaussian_blur
+for tool in memcheck racecheck synccheck initcheck; do
+  compute-sanitizer --tool "$tool" --error-exitcode 1 python -m pytest -q \
+    problems/gaussian_blur -k cluster_seams || exit 1
+done
+for r in 1 2 3; do
+  python -m problems.gaussian_blur.benchmarks.run ksweep \
+    --backends cuda_sep_cluster cuda_sep_fused cuda_sep_2pass --dtypes fp32 fp16 \
+    --output "artifacts/gaussian_blur/cluster/cluster_$r.json" || exit 1
+done
+metrics=smsp__sass_thread_inst_executed_op_ffma_pred_on.sum,launch__registers_per_thread
+metrics+=,launch__shared_mem_per_block_dynamic,sm__warps_active.avg.pct_of_peak_sustained_active
+metrics+=,smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio,launch__cluster_size
+for b in cuda_sep_cluster cuda_sep_fused; do
+  ncu --profile-from-start off --cache-control none --metrics "$metrics" \
+    -o "artifacts/gaussian_blur/cluster/$b" \
+    python -m problems.gaussian_blur.benchmarks.capture "$b" fp32 4096 63
+done
+```
+
+Confirm that Nsight reports `gaussian_blur_cluster` and cluster dimensions 1 × 2 × 1.
+On devices without cluster support the public backend uses the fallback described
+in the [design](design.md#3-sharing-the-vertical-halo-inside-a-cluster).
+
+## Persistent strip comparison
+
+Repeat the [cluster comparison](#cluster-comparison) with the commands below
+to include the persistent variant. Keep the same environment and profiler
+metric list. The grid for the persistent 4096² case should be 128 × 2 blocks
+with a 1 × 2 × 1 cluster. Check the kernel name to rule out fallback.
+
+```bash
+set -e
+python -m pytest -q problems/gaussian_blur
+for tool in memcheck racecheck synccheck initcheck; do
+  compute-sanitizer --tool "$tool" --error-exitcode 1 python -m pytest -q \
+    problems/gaussian_blur -k persistent_ring
+done
+out=artifacts/gaussian_blur/persistent
+backends=(cuda_sep_persistent cuda_sep_cluster cuda_sep_fused cuda_sep_2pass)
+for r in 1 2 3; do
+  python -m problems.gaussian_blur.benchmarks.run ksweep \
+    --backends "${backends[@]}" --dtypes fp32 fp16 --output "$out/strip_$r.json"
+done
+metrics=smsp__sass_thread_inst_executed_op_ffma_pred_on.sum,launch__registers_per_thread
+metrics+=,launch__shared_mem_per_block_dynamic,sm__warps_active.avg.pct_of_peak_sustained_active
+metrics+=,smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio,launch__cluster_size
+for b in "${backends[@]}"; do
+  ncu --profile-from-start off --cache-control none --metrics "$metrics" \
+    -o "$out/$b" python -m problems.gaussian_blur.benchmarks.capture "$b" fp32 4096 63
+done
+```
+
+Sum `smsp__sass_thread_inst_executed_op_ffma_pred_on.sum` over all kernels in
+a call and divide by 4096². For the two-pass backend both launches count.

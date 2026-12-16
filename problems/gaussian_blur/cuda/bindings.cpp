@@ -32,11 +32,11 @@ void gaussian_blur(const at::Tensor &image, const at::Tensor &kernel, at::Tensor
   launch_gaussian_blur(image, kernel, out, variant, reg_outputs);
 }
 
-// Variants 3-5 with the kernel already factored: row (KW,) and col (KH,) FP32 factors on the
+// Variants 3-7 with the kernel already factored: row (KW,) and col (KH,) FP32 factors on the
 // image's device, out = conv2d(image, outer(col, row)).
 void gaussian_blur_separable(const at::Tensor &image, const at::Tensor &row, const at::Tensor &col,
                              at::Tensor out, int64_t variant) {
-  TORCH_CHECK(variant >= 3 && variant <= 5, "gaussian_blur_separable: invalid variant");
+  TORCH_CHECK(variant >= 3 && variant <= 7, "gaussian_blur_separable: invalid variant");
   for (const auto &t : {image, out}) {
     lab::check_cuda_matrix(t, "gaussian_blur_separable");
     lab::check_plain(t, "gaussian_blur_separable");

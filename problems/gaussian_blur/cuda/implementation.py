@@ -10,7 +10,11 @@ TILE_CHUNK x TILE_CHUNK chunks.
 Separable variants take FP32 factors from api.separable_factors: 3 (cuda_sep_2pass) a row
 pass into an FP32 intermediate in global memory, then a column pass; 4
 (cuda_sep_2pass_lowp) the same with the intermediate in the input dtype; 5
-(cuda_sep_fused, the default) both passes in one kernel through shared memory. A kernel
+(cuda_sep_fused, the default) both passes in one kernel through shared memory. Variant 6
+(cuda_sep_cluster) exchanges halo rows within a two-block cluster for KH <= 65 on
+cluster-capable devices, otherwise using the existing fused path. Variant 7
+(cuda_sep_persistent) streams the full height through a per-block ring for KH <= 129,
+falling back to FP32 two-pass if the cluster path is unavailable. A kernel
 separable_factors rejects, or one with KH + KW > MAX_CONST_TAPS, runs cuda_direct_tile
 instead (cuda_direct past MAX_CONST_TAPS taps), so every variant accepts every kernel.
 The factorization is an FP64 SVD on the host: it copies the kernel back and synchronizes
@@ -32,8 +36,10 @@ VARIANT_NAMES = (
     "sep_2pass",
     "sep_2pass_lowp",
     "sep_fused",
+    "sep_cluster",
+    "sep_persistent",
 )
-SEPARABLE_VARIANTS = (3, 4, 5)
+SEPARABLE_VARIANTS = (3, 4, 5, 6, 7)
 DEFAULT_VARIANT = 5  # the `cuda` backend
 MAX_CONST_TAPS = 16384  # 64 KiB of FP32; must match kMaxConstTaps in kernels.cu
 TILE_CHUNK = 32  # must match kTileChunk in kernels.cu

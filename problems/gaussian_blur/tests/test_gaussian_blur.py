@@ -538,7 +538,16 @@ def test_cuda_alias_is_sep_fused():
 
     assert dispatch.resolve(api, "cuda") == ("cuda", {})
     assert implementation.DEFAULT_VARIANT == api.VARIANTS["cuda_sep_fused"][1]["variant"]
-    names = ["direct", "direct_const", "direct_tile", "sep_2pass", "sep_2pass_lowp", "sep_fused"]
+    names = [
+        "direct",
+        "direct_const",
+        "direct_tile",
+        "sep_2pass",
+        "sep_2pass_lowp",
+        "sep_fused",
+        "sep_cluster",
+        "sep_persistent",
+    ]
     for variant, name in enumerate(names):
         assert api.VARIANTS[f"cuda_{name}"] == ("cuda", {"variant": variant})
         assert implementation.VARIANT_NAMES[variant] == name
@@ -606,7 +615,7 @@ def test_cuda_grid_tails(shape, dtype):
         torch.testing.assert_close(out, api.gaussian_blur(image, kernel), rtol=rtol, atol=atol)
 
 
-@pytest.mark.parametrize("variant", [0, 1, 2, 3, 4, 5])
+@pytest.mark.parametrize("variant", [0, 1, 2, 3, 4, 5, 6, 7])
 @pytest.mark.parametrize("dtype", api.DTYPES)
 def test_binding_misaligned_output(dtype, variant):
     """The API always allocates an aligned output; through the extension an output one
@@ -661,7 +670,7 @@ def test_separable_binding_rejects_invalid_arguments():
     out = torch.empty_like(image)
     bad = [
         (image, row, col, out, 2),  # variant: the direct ones use gaussian_blur
-        (image, row, col, out, 6),
+        (image, row, col, out, 8),
         (image, torch.zeros(4, device="cuda"), col, out, 5),  # even KW
         (image, row, torch.zeros(2, device="cuda"), out, 5),  # even KH
         (image, row.half(), col, out, 5),  # factors are FP32 for every image dtype
@@ -687,7 +696,7 @@ def test_cuda_rejects_invalid_variant():
     from problems.gaussian_blur.cuda.implementation import gaussian_blur
 
     image, kernel = torch.zeros(8, 9, device="cuda"), torch.zeros(3, 3, device="cuda")
-    for variant in (-1, 6):
+    for variant in (-1, 8):
         with pytest.raises(ValueError):
             gaussian_blur(image, kernel, variant=variant)
 
@@ -748,7 +757,13 @@ def test_cuda_rejects_invalid_reg_outputs():
             api.gaussian_blur(image, kernel, **options)
 
 
-SEPARABLE_BACKENDS = ["cuda_sep_2pass", "cuda_sep_2pass_lowp", "cuda_sep_fused"]
+SEPARABLE_BACKENDS = [
+    "cuda_sep_2pass",
+    "cuda_sep_2pass_lowp",
+    "cuda_sep_fused",
+    "cuda_sep_cluster",
+    "cuda_sep_persistent",
+]
 # Gaussian kernels from 1 x 1 to past a tile chunk along each axis, and two tall ones. The
 # fused kernel's tile is 32, 64 or 128 rows (KH <= 15, <= 47, larger) and its shared memory is
 # the intermediate, (rows + KH) x 64 floats: 255 x 3 (98 KB) still runs fused, 511 x 1
@@ -760,8 +775,8 @@ SEPARABLE_KERNELS = [(1, 1), (3, 3), (21, 21), (1, 65), (65, 1), (33, 97), (255,
 @pytest.mark.parametrize("dtype", api.DTYPES)
 def test_cuda_sep_variants_agree(dtype, k):
     """Both passes sum each output in the same order (n, then m) with an FP32 intermediate,
-    so cuda_sep_fused and cuda_sep_2pass agree bit for bit, whichever path variant 5 takes;
-    in FP32 the lowp intermediate rounds nothing, so it agrees too. All three stay within
+    so fused, cluster, persistent and two-pass agree bit for bit, including their fallback paths;
+    in FP32 the lowp intermediate rounds nothing, so it agrees too. All stay within
     their bounds against the exact result (cuda_sep_2pass_lowp: widened by its rounding)."""
     skip_if_unavailable("cuda")
     dtype = api.DTYPES[dtype]
@@ -772,6 +787,8 @@ def test_cuda_sep_variants_agree(dtype, k):
     kernel = cases.gaussian_2d(kh, kw).to(dtype).cuda()
     outs = {b: api.gaussian_blur(image, kernel, backend=b) for b in SEPARABLE_BACKENDS}
     assert torch.equal(outs["cuda_sep_fused"], outs["cuda_sep_2pass"])
+    assert torch.equal(outs["cuda_sep_cluster"], outs["cuda_sep_2pass"])
+    assert torch.equal(outs["cuda_sep_persistent"], outs["cuda_sep_2pass"])
     if dtype == torch.float32:
         assert torch.equal(outs["cuda_sep_2pass_lowp"], outs["cuda_sep_2pass"])
     for backend, out in outs.items():
@@ -798,6 +815,56 @@ def test_cuda_sep_grid_tails(dtype, shape, kh):
     for backend in SEPARABLE_BACKENDS:
         out = api.gaussian_blur(image, kernel, backend=backend)
         torch.testing.assert_close(out, api.gaussian_blur(image, kernel), rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("dtype", api.DTYPES)
+@pytest.mark.parametrize("h,w", [(127, 65), (129, 63), (256, 64), (513, 131)])
+def test_cuda_cluster_seams(dtype, h, w):
+    """Exercise both peer directions, outer halos, padded ranks and the KH=67 fallback.
+    Asymmetric signed factors expose reversed/shifted rows even at a cluster seam."""
+    ext = cuda_extension()
+    dtype = api.DTYPES[dtype]
+    skip_unsupported_dtype(dtype)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        s = Sampler(torch.float32, "cuda", seed=23)
+        image = s.randn(h, w).to(dtype)
+        row = s.randn(13)
+        expected, actual = torch.empty_like(image), torch.empty_like(image)
+        for kh in (1, 3, 5, 15, 31, 63, 65, 67):
+            col = s.randn(kh)
+            ext.gaussian_blur_separable(image, row, col, expected, 3)
+            ext.gaussian_blur_separable(image, row, col, actual, 6)
+            assert torch.equal(actual, expected), kh
+
+
+@pytest.mark.parametrize("dtype", api.DTYPES)
+@pytest.mark.parametrize(
+    "h,w", [(1, 1), (127, 32), (128, 33), (129, 31), (256, 64), (257, 65), (1031, 67)]
+)
+def test_cuda_persistent_ring(dtype, h, w):
+    """Both slot parities, repeated role swaps, partial groups and the KH=131 fallback."""
+    ext = cuda_extension()
+    dtype = api.DTYPES[dtype]
+    skip_unsupported_dtype(dtype)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        s = Sampler(torch.float32, "cuda", seed=24)
+        image = s.randn(h, w).to(dtype)
+        expected, actual = torch.empty_like(image), torch.empty_like(image)
+        for kh, kw in [
+            (1, 1),
+            (3, 7),
+            (15, 33),
+            (31, 1),
+            (63, 63),
+            (65, 5),
+            (127, 9),
+            (129, 3),
+            (131, 5),
+        ]:
+            row, col = s.randn(kw), s.randn(kh)
+            ext.gaussian_blur_separable(image, row, col, expected, 3)
+            ext.gaussian_blur_separable(image, row, col, actual, 7)
+            assert torch.equal(actual, expected), (kh, kw)
 
 
 @pytest.mark.parametrize("backend", [*SEPARABLE_BACKENDS, "cuda"])

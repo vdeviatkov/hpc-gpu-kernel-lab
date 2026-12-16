@@ -26,7 +26,7 @@
 //
 //   3 sep_2pass             row pass (the tile kernel with KH = 1) into an FP32 intermediate
 //                           in global memory, then a column pass with a register window
-//                           along y. 2 (KH + KW) FMAs per output instead of 2 KH KW, plus
+//                           along y. KH + KW FMAs per output instead of KH KW, plus
 //                           one intermediate write and read.
 //   4 sep_2pass_lowp        the same with the intermediate stored in the input dtype: half
 //                           the intermediate traffic in FP16/BF16, one extra rounding per
@@ -38,9 +38,14 @@
 //                           every block that needs them. Falls back to variant 3 when its
 //                           shared memory exceeds the device's per-block limit.
 //
+//   6 sep_cluster           two fused tiles exchange horizontal results across internal
+//                           boundaries via cluster shared memory. See launch_cluster.
+//   7 sep_persistent        a cluster owns a full-height strip and retains the vertical
+//                           overlap in a ring. Falls back to variant 3.
+//
 // Every variant sums each output's products in a fixed order: row-major over the taps for
-// 0-2 (chunk by chunk past kTileChunk taps in variant 2), and n then m for 3-5, so variants
-// 3 and 5 agree bit for bit.
+// 0-2 (chunk by chunk past kTileChunk taps in variant 2), and n then m for 3-7, so variants
+// 3, 5, 6 and 7 agree bit for bit.
 //
 // Variants 0 and 1 run the full KH x KW window with predicated image loads; see blur_pixel.
 #include <ATen/ATen.h>
@@ -49,6 +54,9 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
+#if CUDART_VERSION >= 12000
+#include <cooperative_groups.h>
+#endif
 
 #include <climits>
 #include <cstdint>
@@ -70,8 +78,9 @@ __constant__ float c_w[kMaxConstTaps];
 // register (LDCU). A per-thread clipped loop (start max(0, -left)) would make the index
 // lane-dependent and turn those into per-lane constant loads.
 template <typename T, typename W>
-__device__ __forceinline__ void blur_pixel(const T *__restrict__ image, const W *__restrict__ weights,
-                                           T *__restrict__ out, int h, int w, int kh, int kw) {
+__device__ __forceinline__ void blur_pixel(const T *__restrict__ image,
+                                           const W *__restrict__ weights, T *__restrict__ out,
+                                           int h, int w, int kh, int kw) {
   const int col = blockIdx.x * kBlockX + threadIdx.x;
   const int row = blockIdx.y * kBlockY + threadIdx.y;
   if (row >= h || col >= w)
@@ -124,15 +133,11 @@ constexpr int kTileThreads = kBlockX * kBlockY;
 constexpr int kTileChunk = 32;
 constexpr int kTileRegOutputs = 8; // default R; must match REG_OUTPUTS in implementation.py
 
-template <int R>
-__host__ __device__ constexpr int tile_pitch(int width) { // floats per staged row
+template <int R> __host__ __device__ constexpr int tile_pitch(int width) { // floats per staged row
   return width + width / R + 1;
 }
 
-template <int R>
-__device__ __forceinline__ int pad(int c) {
-  return c + c / R;
-}
+template <int R> __device__ __forceinline__ int pad(int c) { return c + c / R; }
 
 // acc[r] += sum_{j < n} load(r + j) * c_w[w0 + j] for r < R, summed in order j = 0 .. n - 1:
 // conv1d's sliding register window. win holds load(j .. j + R - 1); within a group of R taps
@@ -165,8 +170,7 @@ __device__ __forceinline__ void window(Load load, int w0, int n, float (&acc)[R]
   }
 }
 
-template <int R>
-__host__ int tile_smem_bytes(int kh, int kw) {
+template <int R> __host__ int tile_smem_bytes(int kh, int kw) {
   const int cm = kh < kTileChunk ? kh : kTileChunk, cn = kw < kTileChunk ? kw : kTileChunk;
   return (kBlockY + cm - 1) * tile_pitch<R>(kBlockX * R + cn) * int(sizeof(float));
 }
@@ -207,7 +211,8 @@ __global__ void gaussian_blur_tile(const T *__restrict__ image, TO *__restrict__
         float *tile_row = tile + rr * pitch;
         for (int cc = tx; cc < width; cc += kBlockX) {
           const int c = left + cc;
-          tile_row[pad<R>(cc)] = (row_in && c >= 0 && c < w) ? static_cast<float>(image_row[c]) : 0.0f;
+          tile_row[pad<R>(cc)] =
+              (row_in && c >= 0 && c < w) ? static_cast<float>(image_row[c]) : 0.0f;
         }
       }
       __syncthreads();
@@ -238,8 +243,10 @@ void launch_tile(const T *image, TO *out, int h, int w, int kh, int kw, cudaStre
     C10_CUDA_CHECK(cudaFuncSetAttribute(gaussian_blur_tile<T, TO, R>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
   const int64_t grid_x = (int64_t(w) + kBlockX * R - 1) / (kBlockX * R);
-  const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>((h + kBlockY - 1) / kBlockY));
-  gaussian_blur_tile<T, TO, R><<<grid, dim3(kBlockX, kBlockY), smem, stream>>>(image, out, h, w, kh, kw);
+  const dim3 grid(static_cast<unsigned>(grid_x),
+                  static_cast<unsigned>((h + kBlockY - 1) / kBlockY));
+  gaussian_blur_tile<T, TO, R>
+      <<<grid, dim3(kBlockX, kBlockY), smem, stream>>>(image, out, h, w, kh, kw);
 }
 
 // --- Separable variants ---------------------------------------------------------------
@@ -299,9 +306,9 @@ __global__ void column_pass(const TI *__restrict__ t, T *__restrict__ out, int h
 // guards only its store), so the weights come through uniform registers (LDCU).
 // FMAs per output: KW (1 + KH / kFusedH) + KH, about 49 at KH = KW = 21 (64-row tile) against
 // 441 direct.
-constexpr int kFusedR = 2;                     // row-pass columns per thread
-constexpr int kFusedW = kBlockX * kFusedR;     // 64 output columns per block
-constexpr int kFusedQ = kFusedW / kBlockX;     // column-pass columns per thread
+constexpr int kFusedR = 2;                 // row-pass columns per thread
+constexpr int kFusedW = kBlockX * kFusedR; // 64 output columns per block
+constexpr int kFusedQ = kFusedW / kBlockX; // column-pass columns per thread
 
 // RY column-pass rows per thread, kBlockY * RY output rows per block. Taller tiles recompute
 // less halo, (8 RY + KH) / (8 RY) row passes per output row, but hold more intermediate in
@@ -314,42 +321,26 @@ __host__ int64_t fused_smem_bytes(int64_t kh, int ry) {
   return (kBlockY * ry + kh) * kFusedW * int64_t(sizeof(float));
 }
 
+template <typename T>
+__device__ __forceinline__ void fused_row(const T *image, int h, int w, int r, int c0, int kw,
+                                          float (&a)[kFusedR]) {
+  const bool row_in = r >= 0 && r < h;
+  const T *image_row = image + (row_in ? int64_t(r) * w : 0);
+#pragma unroll
+  for (int q = 0; q < kFusedR; ++q)
+    a[q] = 0.0f;
+  window<kFusedR>(
+      [&](int i) {
+        const int c = c0 + i;
+        return (row_in && c >= 0 && c < w) ? static_cast<float>(image_row[c]) : 0.0f;
+      },
+      0, kw, a);
+}
+
 template <typename T, int kFusedRY>
-__global__ void gaussian_blur_fused(const T *__restrict__ image, T *__restrict__ out, int h, int w,
-                                    int kh, int kw) {
-  constexpr int kFusedH = kBlockY * kFusedRY;
-  extern __shared__ __align__(16) unsigned char smem_raw[];
-  float *inter = reinterpret_cast<float *>(smem_raw);
+__device__ __forceinline__ void fused_columns(const float *inter, T *out, int h, int w, int kh,
+                                              int kw, int row0, int col0) {
   const int tx = threadIdx.x, ty = threadIdx.y;
-  const int rows = kFusedH + kh;
-  const int col0 = blockIdx.x * kFusedW, row0 = blockIdx.y * kFusedH;
-  const int top = row0 - kh / 2;
-  const int c0 = col0 - kw / 2 + tx * kFusedR; // image column of this thread's window index 0
-  const int t0 = tx * kFusedR;
-
-  for (int rr0 = 0; rr0 < rows; rr0 += kBlockY) {
-    const int rr = min(rr0 + ty, rows - 1); // the last group recomputes row rows - 1
-    const int r = top + rr;
-    const bool row_in = r >= 0 && r < h;
-    const T *image_row = image + (row_in ? int64_t(r) * w : 0);
-    float a[kFusedR];
-#pragma unroll
-    for (int q = 0; q < kFusedR; ++q)
-      a[q] = 0.0f;
-    window<kFusedR>(
-        [&](int i) {
-          const int c = c0 + i;
-          return (row_in && c >= 0 && c < w) ? static_cast<float>(image_row[c]) : 0.0f;
-        },
-        0, kw, a);
-    if (rr0 + ty < rows) {
-#pragma unroll
-      for (int q = 0; q < kFusedR; ++q)
-        inter[rr * kFusedW + t0 + q] = a[q];
-    }
-  }
-  __syncthreads();
-
   const int ry0 = ty * kFusedRY;
 #pragma unroll
   for (int q = 0; q < kFusedQ; ++q) {
@@ -369,6 +360,35 @@ __global__ void gaussian_blur_fused(const T *__restrict__ image, T *__restrict__
   }
 }
 
+template <typename T, int kFusedRY>
+__global__ void gaussian_blur_fused(const T *__restrict__ image, T *__restrict__ out, int h, int w,
+                                    int kh, int kw) {
+  constexpr int kFusedH = kBlockY * kFusedRY;
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  float *inter = reinterpret_cast<float *>(smem_raw);
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const int rows = kFusedH + kh;
+  const int col0 = blockIdx.x * kFusedW, row0 = blockIdx.y * kFusedH;
+  const int top = row0 - kh / 2;
+  const int c0 = col0 - kw / 2 + tx * kFusedR; // image column of this thread's window index 0
+  const int t0 = tx * kFusedR;
+
+  for (int rr0 = 0; rr0 < rows; rr0 += kBlockY) {
+    const int rr = min(rr0 + ty, rows - 1); // the last group recomputes row rows - 1
+    const int r = top + rr;
+    float a[kFusedR];
+    fused_row(image, h, w, r, c0, kw, a);
+    if (rr0 + ty < rows) {
+#pragma unroll
+      for (int q = 0; q < kFusedR; ++q)
+        inter[rr * kFusedW + t0 + q] = a[q];
+    }
+  }
+  __syncthreads();
+
+  fused_columns<T, kFusedRY>(inter, out, h, w, kh, kw, row0, col0);
+}
+
 template <typename T, int RY>
 void launch_fused(const T *image, T *out, int h, int w, int kh, int kw, int smem,
                   cudaStream_t stream) {
@@ -377,8 +397,199 @@ void launch_fused(const T *image, T *out, int h, int w, int kh, int kw, int smem
                                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
   const dim3 grid(static_cast<unsigned>((int64_t(w) + kFusedW - 1) / kFusedW),
                   static_cast<unsigned>((h + kBlockY * RY - 1) / (kBlockY * RY)));
-  gaussian_blur_fused<T, RY><<<grid, dim3(kBlockX, kBlockY), smem, stream>>>(image, out, h, w, kh, kw);
+  gaussian_blur_fused<T, RY>
+      <<<grid, dim3(kBlockX, kBlockY), smem, stream>>>(image, out, h, w, kh, kw);
 }
+
+#if CUDART_VERSION >= 12000
+// A vertical pair owns 2H output rows. Each block computes its H rows plus
+// the outer halo (radius rows) and sends its radius rows at the internal seam
+// to its peer. Both column passes then use only local shared memory.
+constexpr int kClusterBlocks = 2;
+constexpr int kClusterRY = 16;
+constexpr int kClusterH = kBlockY * kClusterRY;
+
+template <typename T>
+__global__ void gaussian_blur_cluster(const T *__restrict__ image, T *__restrict__ out, int h,
+                                      int w, int kh, int kw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  namespace cg = cooperative_groups;
+  const auto cluster = cg::this_cluster();
+  const int rank = cluster.block_rank();
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  float *inter = reinterpret_cast<float *>(smem_raw);
+  const int row0 = blockIdx.y * kClusterH, col0 = blockIdx.x * kFusedW;
+  const int t0 = threadIdx.x * kFusedR;
+  const int radius = kh / 2;
+  // Even the padded block of the last pair must be alive before any remote store.
+  cluster.sync();
+  float *peer = cluster.map_shared_rank(inter, rank ^ 1);
+  // Walk outward from the seam so peer stores are issued first. Both shared
+  // arrays start at the block's row0 - radius, exactly H rows apart.
+  for (int d = threadIdx.y; d < kClusterH + radius; d += kBlockY) {
+    const int rr = rank == 0 ? kClusterH + radius - 1 - d : radius + d;
+    float a[kFusedR];
+    fused_row(image, h, w, row0 - radius + rr, col0 - kw / 2 + t0, kw, a);
+#pragma unroll
+    for (int q = 0; q < kFusedR; ++q) {
+      inter[rr * kFusedW + t0 + q] = a[q];
+      if (d < radius) {
+        const int dest = rank == 0 ? rr - kClusterH : rr + kClusterH;
+        peer[dest * kFusedW + t0 + q] = a[q];
+      }
+    }
+  }
+  // All remote writes have completed. No block accesses any peer after this barrier.
+  cluster.sync();
+  fused_columns<T, kClusterRY>(inter, out, h, w, kh, kw, row0, col0);
+#else
+  // Older device images may be part of the same fat binary. Never launch this stub.
+  __trap();
+#endif
+}
+
+// A cluster owns 32 columns for the entire image. A block produces H rows per
+// step, keeping two H-row slots. The lower block becomes the upper block at
+// the next step, so it already owns the overlap from the end of this one.
+constexpr int kStripW = kBlockX;
+constexpr int kStripRY = 16;
+constexpr int kStripH = kBlockY * kStripRY;
+constexpr int kRingRows = 2 * kStripH;
+
+// A half warp produces one row, two adjacent columns per thread. Padding rows
+// enter the ring as zero without running the horizontal filter.
+template <typename T>
+__device__ __forceinline__ void strip_row(const T *image, int h, int w, int r, int col, int kw,
+                                          float *dst, float *peer) {
+  float a[kFusedR] = {};
+  if (r >= 0 && r < h && col < w) {
+    if (col + 1 < w) {
+      fused_row(image, h, w, r, col - kw / 2, kw, a);
+    } else {
+      // Odd image width: compute just the final valid column.
+      for (int i = 0; i < kw; ++i) {
+        const int x = col - kw / 2 + i;
+        const float v = x >= 0 && x < w ? static_cast<float>(image[int64_t(r) * w + x]) : 0.0f;
+        a[0] = fmaf(v, c_w[i], a[0]);
+      }
+    }
+  }
+#pragma unroll
+  for (int q = 0; q < kFusedR; ++q) {
+    dst[q] = a[q];
+    if (peer)
+      peer[q] = a[q];
+  }
+}
+
+template <typename T>
+__global__ void gaussian_blur_persistent(const T *__restrict__ image, T *__restrict__ out, int h,
+                                         int w, int kh, int kw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const auto cluster = cooperative_groups::this_cluster();
+  const int rank = cluster.block_rank();
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  float *ring = reinterpret_cast<float *>(smem_raw);
+  const int radius = kh / 2, overlap = kh - 1;
+  const int col0 = blockIdx.x * kStripW;
+  const int tid = threadIdx.y * kBlockX + threadIdx.x;
+  constexpr int lanes = kStripW / kFusedR;
+  const int x = (tid % lanes) * kFusedR;
+  const int y = tid / lanes;
+  constexpr int stride = kTileThreads / lanes;
+
+  // Prime the last S = KH - 1 rows of slot 0 with image rows [-radius, radius).
+  if (rank == 0) {
+    for (int i = y; i < overlap; i += stride)
+      strip_row(image, h, w, i - radius, col0 + x, kw, ring + (kStripH - overlap + i) * kStripW + x,
+                nullptr);
+  }
+  for (int base = 0, phase = 0; base < h; base += 2 * kStripH, phase ^= 1) {
+    const bool first = rank == phase;
+    const int top = base + (first ? 0 : kStripH);
+    const int old = phase * kStripH;
+    const int fresh = kStripH - old;
+    // Make both blocks resident before any peer access, and wait for the
+    // preceding column pass before reusing either block's ring slots.
+    cluster.sync();
+    float *other = cluster.map_shared_rank(ring, rank ^ 1);
+    for (int d = y; d < kStripH; d += stride) {
+      const int i = kStripH - 1 - d;
+      // New rows [top+r, top+H+r). The last S rows are the next tile's prefix.
+      float *peer = first && d < overlap ? other + (old + i) * kStripW + x : nullptr;
+      strip_row(image, h, w, top + radius + i, col0 + x, kw, ring + (fresh + i) * kStripW + x,
+                peer);
+    }
+    cluster.sync(); // all peer writes complete, including on the final iteration
+
+    const int col = col0 + threadIdx.x;
+    const int offset = threadIdx.y * kStripRY;
+    const int row = top + offset;
+    if (row < h && col < w) {
+      const int start = old + kStripH - overlap + offset;
+      auto load = [&](int i) { return ring[((start + i) % kRingRows) * kStripW + threadIdx.x]; };
+      if (row + kStripRY <= h) {
+        float a[kStripRY] = {};
+        window<kStripRY>(load, kw, kh, a);
+#pragma unroll
+        for (int j = 0; j < kStripRY; ++j)
+          out[int64_t(row + j) * w + col] = static_cast<T>(a[j]);
+      } else {
+        for (int j = 0; row + j < h; ++j) {
+          float a = 0.0f;
+          for (int i = 0; i < kh; ++i)
+            a = fmaf(load(j + i), c_w[kw + i], a);
+          out[int64_t(row + j) * w + col] = static_cast<T>(a);
+        }
+      }
+    }
+  }
+#else
+  __trap();
+#endif
+}
+
+template <typename T>
+bool launch_cluster(const T *image, T *out, int h, int w, int kh, int kw, int device,
+                    cudaStream_t stream, bool persistent) {
+  // The persistent ring retains up to H overlap rows. The independent pair
+  // stays within the default 48 KiB per block. The KH limits are 129 and 65, respectively.
+  if (persistent ? kh - 1 > kStripH : (kClusterH + kh - 1) * kFusedW * sizeof(float) > 48 * 1024)
+    return false;
+  const auto kernel = persistent ? gaussian_blur_persistent<T> : gaussian_blur_cluster<T>;
+  int supported = 0;
+  C10_CUDA_CHECK(cudaDeviceGetAttribute(&supported, cudaDevAttrClusterLaunch, device));
+  if (!supported)
+    return false;
+  cudaFuncAttributes attrs{};
+  C10_CUDA_CHECK(cudaFuncGetAttributes(&attrs, kernel));
+  if (attrs.ptxVersion < 90)
+    return false;
+  cudaLaunchConfig_t config{};
+  config.blockDim = dim3(kBlockX, kBlockY);
+  if (persistent) {
+    config.gridDim = dim3((int64_t(w) + kStripW - 1) / kStripW, kClusterBlocks);
+    config.dynamicSmemBytes = kRingRows * kStripW * sizeof(float);
+  } else {
+    constexpr int group = kClusterBlocks * kClusterH;
+    config.gridDim =
+        dim3((int64_t(w) + kFusedW - 1) / kFusedW, ((h + group - 1) / group) * kClusterBlocks);
+    config.dynamicSmemBytes = (kClusterH + kh - 1) * kFusedW * sizeof(float);
+  }
+  config.stream = stream;
+  int max_blocks = 0;
+  C10_CUDA_CHECK(cudaOccupancyMaxPotentialClusterSize(&max_blocks, kernel, &config));
+  if (max_blocks < kClusterBlocks)
+    return false;
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeClusterDimension;
+  attr.val.clusterDim = {1, kClusterBlocks, 1};
+  config.attrs = &attr;
+  config.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, image, out, h, w, kh, kw));
+  return true;
+}
+#endif
 
 // Variants 3 and 4: the tile kernel with KH = 1 is the row pass (weights c_w[0 .. KW)).
 template <typename T, typename TI>
@@ -387,7 +598,8 @@ void launch_two_pass(const T *image, TI *inter, T *out, int h, int w, int kh, in
   launch_tile<T, TI, kTileRegOutputs>(image, inter, h, w, 1, kw, stream);
   const dim3 grid(static_cast<unsigned>((int64_t(w) + kBlockX - 1) / kBlockX),
                   static_cast<unsigned>((h + kBlockY * kColumnRows - 1) / (kBlockY * kColumnRows)));
-  column_pass<TI, T, kColumnRows><<<grid, dim3(kBlockX, kBlockY), 0, stream>>>(inter, out, h, w, kh, kw);
+  column_pass<TI, T, kColumnRows>
+      <<<grid, dim3(kBlockX, kBlockY), 0, stream>>>(inter, out, h, w, kh, kw);
 }
 
 } // namespace
@@ -404,7 +616,8 @@ void launch_gaussian_blur(const at::Tensor &image, const at::Tensor &kernel, at:
   const int64_t grid_y = (h + kBlockY - 1) / kBlockY;
   TORCH_CHECK(grid_y <= 65535, "gaussian_blur: more than ", 65535 * kBlockY, " rows");
   const dim3 block(kBlockX, kBlockY);
-  const dim3 grid(static_cast<unsigned>((w + kBlockX - 1) / kBlockX), static_cast<unsigned>(grid_y));
+  const dim3 grid(static_cast<unsigned>((w + kBlockX - 1) / kBlockX),
+                  static_cast<unsigned>(grid_y));
   TORCH_CHECK(variant >= 0 && variant <= 2, "gaussian_blur: invalid variant");
   TORCH_CHECK(reg_outputs == 2 || reg_outputs == 4 || reg_outputs == 8,
               "gaussian_blur: reg_outputs must be 2, 4 or 8");
@@ -420,23 +633,24 @@ void launch_gaussian_blur(const at::Tensor &image, const at::Tensor &kernel, at:
                                            cudaMemcpyDeviceToDevice, stream));
   }
 
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, image.scalar_type(), "gaussian_blur", [&] {
-    const auto *ip = image.data_ptr<scalar_t>();
-    auto *op = out.data_ptr<scalar_t>();
-    const int h32 = static_cast<int>(h), w32 = static_cast<int>(w);
-    const int kh32 = static_cast<int>(kh), kw32 = static_cast<int>(kw);
-    if (variant == 0)
-      gaussian_blur_direct<scalar_t>
-          <<<grid, block, 0, stream>>>(ip, kernel.data_ptr<scalar_t>(), op, h32, w32, kh32, kw32);
-    else if (variant == 1)
-      gaussian_blur_const<scalar_t><<<grid, block, 0, stream>>>(ip, op, h32, w32, kh32, kw32);
-    else if (reg_outputs == 2)
-      launch_tile<scalar_t, scalar_t, 2>(ip, op, h32, w32, kh32, kw32, stream);
-    else if (reg_outputs == 4)
-      launch_tile<scalar_t, scalar_t, 4>(ip, op, h32, w32, kh32, kw32, stream);
-    else
-      launch_tile<scalar_t, scalar_t, 8>(ip, op, h32, w32, kh32, kw32, stream);
-  });
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf, at::kBFloat16, image.scalar_type(), "gaussian_blur", [&] {
+        const auto *ip = image.data_ptr<scalar_t>();
+        auto *op = out.data_ptr<scalar_t>();
+        const int h32 = static_cast<int>(h), w32 = static_cast<int>(w);
+        const int kh32 = static_cast<int>(kh), kw32 = static_cast<int>(kw);
+        if (variant == 0)
+          gaussian_blur_direct<scalar_t><<<grid, block, 0, stream>>>(
+              ip, kernel.data_ptr<scalar_t>(), op, h32, w32, kh32, kw32);
+        else if (variant == 1)
+          gaussian_blur_const<scalar_t><<<grid, block, 0, stream>>>(ip, op, h32, w32, kh32, kw32);
+        else if (reg_outputs == 2)
+          launch_tile<scalar_t, scalar_t, 2>(ip, op, h32, w32, kh32, kw32, stream);
+        else if (reg_outputs == 4)
+          launch_tile<scalar_t, scalar_t, 4>(ip, op, h32, w32, kh32, kw32, stream);
+        else
+          launch_tile<scalar_t, scalar_t, 8>(ip, op, h32, w32, kh32, kw32, stream);
+      });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -447,7 +661,7 @@ void launch_gaussian_blur_separable(const at::Tensor &image, const at::Tensor &r
   const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device).stream();
   const int64_t h = image.size(0), w = image.size(1);
   const int64_t kh = col.numel(), kw = row.numel();
-  TORCH_CHECK(variant >= 3 && variant <= 5, "gaussian_blur: invalid separable variant");
+  TORCH_CHECK(variant >= 3 && variant <= 7, "gaussian_blur: invalid separable variant");
   TORCH_CHECK(h + kh <= INT_MAX && w + kw <= INT_MAX, "gaussian_blur: dimensions exceed INT_MAX");
   TORCH_CHECK((h + kBlockY - 1) / kBlockY <= 65535, "gaussian_blur: more than ", 65535 * kBlockY,
               " rows");
@@ -460,36 +674,44 @@ void launch_gaussian_blur_separable(const at::Tensor &image, const at::Tensor &r
                                          kw * sizeof(float), cudaMemcpyDeviceToDevice, stream));
 
   int smem_limit = 0;
-  C10_CUDA_CHECK(cudaDeviceGetAttribute(&smem_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  C10_CUDA_CHECK(
+      cudaDeviceGetAttribute(&smem_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
   const int ry = fused_rows_per_thread(kh);
   const int64_t fused_smem = fused_smem_bytes(kh, ry);
-  const bool fused = variant == 5 && fused_smem <= smem_limit; // else variant 3
+  const bool fused = (variant == 5 || variant == 6) && fused_smem <= smem_limit; // else variant 3
   const bool lowp = variant == 4;
 
-  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, image.scalar_type(), "gaussian_blur", [&] {
-    const auto *ip = image.data_ptr<scalar_t>();
-    auto *op = out.data_ptr<scalar_t>();
-    const int h32 = static_cast<int>(h), w32 = static_cast<int>(w);
-    const int kh32 = static_cast<int>(kh), kw32 = static_cast<int>(kw);
-    if (fused) {
-      const int sm = static_cast<int>(fused_smem);
-      if (ry == 16)
-        launch_fused<scalar_t, 16>(ip, op, h32, w32, kh32, kw32, sm, stream);
-      else if (ry == 8)
-        launch_fused<scalar_t, 8>(ip, op, h32, w32, kh32, kw32, sm, stream);
-      else
-        launch_fused<scalar_t, 4>(ip, op, h32, w32, kh32, kw32, sm, stream);
-    } else if (lowp) {
-      // Allocated on the current stream: the caching allocator reuses it only after the
-      // column pass, queued behind it, has run.
-      at::Tensor inter = at::empty({h, w}, image.options());
-      launch_two_pass<scalar_t, scalar_t>(ip, inter.data_ptr<scalar_t>(), op, h32, w32, kh32, kw32,
-                                          stream);
-    } else {
-      at::Tensor inter = at::empty({h, w}, image.options().dtype(at::kFloat));
-      launch_two_pass<scalar_t, float>(ip, inter.data_ptr<float>(), op, h32, w32, kh32, kw32, stream);
-    }
-  });
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf, at::kBFloat16, image.scalar_type(), "gaussian_blur", [&] {
+        const auto *ip = image.data_ptr<scalar_t>();
+        auto *op = out.data_ptr<scalar_t>();
+        const int h32 = static_cast<int>(h), w32 = static_cast<int>(w);
+        const int kh32 = static_cast<int>(kh), kw32 = static_cast<int>(kw);
+#if CUDART_VERSION >= 12000
+        if ((variant == 6 || variant == 7) &&
+            launch_cluster(ip, op, h32, w32, kh32, kw32, device, stream, variant == 7))
+          return;
+#endif
+        if (fused) {
+          const int sm = static_cast<int>(fused_smem);
+          if (ry == 16)
+            launch_fused<scalar_t, 16>(ip, op, h32, w32, kh32, kw32, sm, stream);
+          else if (ry == 8)
+            launch_fused<scalar_t, 8>(ip, op, h32, w32, kh32, kw32, sm, stream);
+          else
+            launch_fused<scalar_t, 4>(ip, op, h32, w32, kh32, kw32, sm, stream);
+        } else if (lowp) {
+          // Allocated on the current stream: the caching allocator reuses it only after the
+          // column pass, queued behind it, has run.
+          at::Tensor inter = at::empty({h, w}, image.options());
+          launch_two_pass<scalar_t, scalar_t>(ip, inter.data_ptr<scalar_t>(), op, h32, w32, kh32,
+                                              kw32, stream);
+        } else {
+          at::Tensor inter = at::empty({h, w}, image.options().dtype(at::kFloat));
+          launch_two_pass<scalar_t, float>(ip, inter.data_ptr<float>(), op, h32, w32, kh32, kw32,
+                                           stream);
+        }
+      });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

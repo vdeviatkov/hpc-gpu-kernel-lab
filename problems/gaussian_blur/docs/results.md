@@ -2,9 +2,27 @@
 
 [← Gaussian Blur](../README.md) · [Design](design.md) · **Results** · [Benchmarking](benchmarking.md) · [Profiling](profiling.md)
 
-**Session:** 2026-12-07, cuda.0, RTX 5080 (84 SMs, 64 MiB L2), CUDA toolkit 13.4.92, PyTorch
-2.14.1 (CUDA 13.0, cuDNN 9.24), Triton 3.8.0, driver 615.71.09. Clocks unlocked; no other
-compute processes. The sweep took 22 minutes and passed its correctness gate first: 1414
+**Which CUDA kernel should I use?** For the six [separable kernels measured on
+16 December](#filter-size-at-4096-by-4096), ordinary fusion was fastest for every tested
+K through 31 at 4096². Two-pass won at K = 63 in both precisions. The persistent
+kernel eliminated repeated horizontal work, but still took more than twice as
+long as two-pass at K = 63 in FP32.
+
+[Filter size](#k-sweep-at-4096-by-4096) · [Image size](#size-sweep-k--15) · [Roofline](#roofline-including-the-cluster-kernels) ·
+[Shared halo](#cluster-comparison) · [Persistent strip](#persistent-strip-comparison) ·
+[2, 4 and 8 blocks](#persistent-cluster-size)
+
+The main charts overlay the **16 December cluster results** on the **7 December
+baseline**. For comparisons within a single session, use the lower panels with
+the 16 December fused and two-pass controls. The
+[cluster summary](../benchmarks/cluster_summary.json) records all three run
+medians per case and the Nsight Compute counters used in the comparison.
+
+## Baseline measurements
+
+On 2026-12-07 the baseline ran on cuda.0, an RTX 5080 (84 SMs, 64 MiB L2), CUDA toolkit 13.4.92, PyTorch
+2.14.1 (CUDA 13.0, cuDNN 9.24), Triton 3.8.0, driver 615.71.09. Clocks were unlocked and no other
+compute processes were running. The sweep took 22 minutes and passed its correctness gate first: 1414
 tests passed (100 JAX skips), and Compute Sanitizer memcheck, racecheck, synccheck and
 initcheck reported 0 errors and 0 hazards over the CUDA and Triton tests.
 
@@ -12,9 +30,9 @@ Each timing is the **median of three run medians**, each from 100 CUDA-event sam
 25 warm-ups, with inputs reused and output allocation included. The separable backends'
 factors are memoized per kernel tensor ([benchmarking](benchmarking.md)), so those timings
 are the kernels alone; the per-call factorization is measured separately below. Run-median
-spread: median 0.2%, max 12.2%, 6 of 424 over 5%. The JSON records no commit: the code ran
-from a synced copy identical to this tree. Compact evidence:
-[measured_summary.json](../benchmarks/measured_summary.json),
+spread: median 0.2%, max 12.2%, 6 of 424 over 5%. The synced baseline copy recorded no commit.
+The baseline measurements are in
+[measured_summary.json](../benchmarks/measured_summary.json) and
 [precision_summary.json](../benchmarks/precision_summary.json).
 
 **Ceilings (measured).** FFMA: **58.9 TFLOP/s** at a sustained 2842 MHz (conv1d's
@@ -22,14 +40,22 @@ fma_peak.py; 61.1 theoretical). Bandwidth: 07's `cuda_vec` copy on a 4096² matr
 GB/s** (FP32) and 796 GB/s (FP16). The memory floor of a 4096² blur, image and output once
 at that bandwidth, is 167 µs (FP32) and 84 µs (FP16).
 
-![Top: latency against K at 4096². The direct kernels climb with K²; cuda_sep_fused sits on
-the memory floor up to K = 15 and stays fastest to K = 31; cuda_sep_2pass is flat at about
-340 µs (FP32) and is fastest at K = 63. Bottom: each point at its own algorithm's intensity
-under the measured roofline.](../figures/k_sweep.svg)
+**How to read the cluster lines.** The red diamonds show the independent cluster pair,
+the fastest cluster kernel at every tested K and square image size in both
+precisions. Purple crosses show the best persistent time for each point, chosen
+from the 2-, 4- and 8-block medians. That line can change block count between
+points. The lower panels show [all six CUDA configurations](#persistent-cluster-size)
+individually. The K sweep uses log latency above and linear latency below.
+
+![FP32 and FP16 latency by filter size for the baseline and the cluster experiments](../figures/k_sweep.svg)
 
 ## Answers
 
-1. **`cuda_sep_fused` is the best kernel from K = 3 to 31, and `cuda_sep_2pass` at K = 63.**
+These observations refer to the 7 December baseline.
+
+1. **With FP32 intermediates, fusion led the separable kernels through K = 31
+   and two-pass won at K = 63.** The [FP16 intermediate](#precision-of-the-low-precision-intermediate)
+   made two-pass faster than fusion at K = 31 in FP16 (258 vs 285 µs).
    Fused runs at **174–177 µs in FP32 for K = 3–15**, 96% of the copy ceiling (760–770 GB/s
    of its 8 B/px minimum traffic): it is on the memory floor, and the filter size is free
    there. At K = 31 it is still fastest (279 µs against 336 for two-pass). At K = 63 it loses,
@@ -82,7 +108,10 @@ under the measured roofline.](../figures/k_sweep.svg)
    for Triton), and the per-call host factorization adds 50–59 µs: 3.3–4.3× the kernels-only
    time.
 
-## K sweep (4096²)
+## K sweep at 4096 by 4096
+
+These are the baseline timings. The [cluster sweep](#filter-size-at-4096-by-4096)
+repeats the same seven filter sizes with the new CUDA configurations.
 
 | FP32 µs, 4096² | K=3 | K=5 | K=7 | K=9 | K=15 | K=31 | K=63 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -155,11 +184,30 @@ Direct time over separable time; above 1 the separable kernel is faster.
 | FP16 | `triton_sep` vs `triton_direct` | 0.48 | 1.14 | 2.14 | 3.50 | 9.39 | 22.79 | 48.97 | 5 |
 | FP16 | `cuda_sep_fused` vs `pytorch` | 15.90 | 21.55 | 31.23 | 38.02 | 70.67 | 174.35 | 332.06 | 3 |
 
+### Roofline including the cluster kernels
+
+The dashed roof uses the measured copy bandwidth and the 58.9 TFLOP/s FP32
+ceiling. The filter sweep above uses 2K² FLOPs per output for the direct
+compute floor and 4K for the separable floor. Here each series uses its own
+algorithmic work, including the fused halo estimate, divided by logical bytes.
+For a 4096² image the independent pair models 2K + K × ⌊K/2⌋ / 128 FMAs
+per pixel and the persistent strip models 2K. The fused estimate counts the
+rows staged in shared memory. At K = 63 it gives 157.01 FMAs per pixel,
+while the [hardware counters](#profiler-check-at-k--63) include the partially
+used final group of rows and give 157.50.
+
+![FP32 and FP16 rooflines with the independent pair and fastest persistent configuration](../figures/roofline.svg)
+
 ## Size sweep (K = 15)
 
-![Effective GB/s against logical traffic at K = 15. The copy ceiling peaks inside L2 and
-drops to about 810 GB/s past it; cuda_sep_fused climbs to the copy ceiling, cuda_sep_2pass
-and triton_sep hold about 400 GB/s (FP32).](../figures/size_sweep.svg)
+Both rows use the same 11 square images. Effective GB/s counts the input,
+filter and output once. The shaded band marks where three and then two
+image buffers reach 64 MiB of L2. The bottom panels use different vertical
+scales for FP32 and FP16.
+
+![Effective bandwidth by square image side at K = 15 for baseline and cluster runs](../figures/size_sweep.svg)
+
+### Baseline on 7 December
 
 | FP32 GB/s, K=15 | 1024² | 1448² | 1792² | 2048² | 2304² | 2560² | 2896² | 3584² | 4096² | 5792² | 8192² |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -188,6 +236,32 @@ and triton_sep hold about 400 GB/s (FP32).](../figures/size_sweep.svg)
 | `triton_sep` | 142 | 150 | 247 | 266 | 286 | 296 | 297 | 309 | 287 | 265 | 268 |
 | `pytorch` | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 6 | 6 | 6 | 6 |
 | time `cuda_sep_2pass` / `cuda_sep_fused` | 1.40 | 1.52 | 1.56 | 1.53 | 1.62 | 1.62 | 1.68 | 1.70 | 1.65 | 1.74 | 1.72 |
+
+### CUDA separable kernels on 16 December
+
+Ordinary fusion was fastest at every measured size in both precisions.
+At 4096² in FP32 it reached 761 GB/s, compared with 527 for independent
+pairs, 399 for two-pass and 336–346 for the persistent variants. The
+[width sweep](#image-width-at-height-4096-and-k--63) holds height fixed
+and uses a larger filter.
+
+| FP32 GB/s | 1024² | 1448² | 1792² | 2048² | 2304² | 2560² | 2896² | 3584² | 4096² | 5792² | 8192² |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cuda_sep_fused` | 342 | 501 | 616 | 660 | 720 | 740 | 759 | 746 | 761 | 793 | 814 |
+| `cuda_sep_2pass` | 249 | 322 | 381 | 412 | 426 | 419 | 422 | 409 | 399 | 394 | 405 |
+| `cuda_sep_cluster` | 304 | 400 | 492 | 522 | 599 | 620 | 553 | 516 | 527 | 536 | 561 |
+| `cuda_sep_persistent` | 182 | 218 | 289 | 338 | 388 | 432 | 270 | 313 | 339 | 334 | 355 |
+| `cuda_sep_persistent_4` | 234 | 245 | 270 | 353 | 355 | 418 | 324 | 371 | 336 | 349 | 373 |
+| `cuda_sep_persistent_8` | 223 | 225 | 326 | 358 | 276 | 349 | 348 | 278 | 346 | 348 | 372 |
+
+| FP16 GB/s | 1024² | 1448² | 1792² | 2048² | 2304² | 2560² | 2896² | 3584² | 4096² | 5792² | 8192² |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cuda_sep_fused` | 166 | 241 | 293 | 321 | 341 | 351 | 365 | 390 | 394 | 401 | 413 |
+| `cuda_sep_2pass` | 121 | 158 | 188 | 205 | 214 | 217 | 215 | 228 | 237 | 227 | 240 |
+| `cuda_sep_cluster` | 141 | 183 | 228 | 238 | 277 | 282 | 285 | 313 | 303 | 269 | 276 |
+| `cuda_sep_persistent` | 84 | 101 | 138 | 159 | 184 | 205 | 141 | 165 | 177 | 164 | 173 |
+| `cuda_sep_persistent_4` | 111 | 113 | 127 | 165 | 166 | 199 | 168 | 202 | 192 | 172 | 183 |
+| `cuda_sep_persistent_8` | 106 | 104 | 149 | 161 | 141 | 165 | 177 | 179 | 192 | 173 | 182 |
 
 ## Factorization cost
 
@@ -370,15 +444,6 @@ uniform datapath, not memory traffic.
 - Every kernel is also instantiated for `double` (`AT_DISPATCH_FLOATING_TYPES_AND2`), which
   the bindings reject: dead code that only costs compile time.
 
-## Next steps
-
-- At K = 63 the fused kernel loses to two-pass (halo recompute plus 33% occupancy): pick
-  two-pass for KH above about 47 in the `cuda` backend, or widen the fused row pass's
-  register window (kFusedR = 2 now) to cut its LSU traffic and registers.
-- Dispatch over FP32, FP16 and BF16 only.
-- Remeasure the cuDNN accuracy margins in design.md on the GPU (the CPU tables stand; the
-  measurement script was lost).
-
 ## Cluster comparison
 
 On 2026-12-16 the [two-block cluster](design.md#3-sharing-the-vertical-halo-inside-a-cluster)
@@ -443,7 +508,8 @@ confirmed 2,113,929,216 FP32 FMAs on a 4096² image at K = 63. That is exactly
 uses one launch and no global intermediate. It took 817.6 µs in FP32, about twice
 the 404.9 µs for two-pass. It remains an opt-in experiment.
 
-Fresh runs on 2026-12-16 used the RTX 5080 and the same toolchain and timing
+This first version used fixed two-block clusters. Runs on 2026-12-16
+used the RTX 5080 and the same toolchain and timing
 protocol as the [cluster comparison](#cluster-comparison). Times are µs per
 4096² Gaussian blur, median of three run medians, 25 warm-ups and 100 CUDA-event
 samples per run. The runner includes output allocation and factor uploads, with
@@ -486,3 +552,126 @@ under memcheck, racecheck, synccheck and initcheck with zero errors or hazards.
 They cover both slot parities, repeated wraps, asymmetric factors, non-default
 streams, tails, KH = 129 and the KH = 131 fallback. An 8.6+PTX build passed
 the same tests on the RTX 5080. No physical pre-SM90 device was tested.
+
+## Persistent cluster size
+
+**Eight blocks helped narrow strips most.** With a 4096-row image and K = 63,
+increasing the cluster size from two to eight cut FP32 time from 328.4 to
+126.5 µs at width 512 (2.60×). At width 4096 the two-block configuration
+was faster. Two-pass beat all three persistent sizes at every measured width
+for K = 63, so the persistent backend remains opt-in with two blocks by default.
+
+The [cluster study](benchmarking.md#persistent-cluster-size) ran on 2026-12-16
+on the same RTX 5080, CUDA 13.4.92, PyTorch 2.14.1+cu130 and driver 615.71.09.
+Latency is the median of three run medians in µs with 25 warm-ups and 100
+CUDA-event samples. All timed cases passed the PyTorch comparison. Factors
+were cached, inputs reused and allocation included. The named sizes all run
+the same binary, with the size set at launch. These are fresh measurements
+of the generalized kernel. The earlier two-block table used a fixed pair.
+Local samples and profiles are in `artifacts/gaussian_blur/cluster_sizes/`.
+
+### Filter size at 4096 by 4096
+
+| Dtype and backend | K=3 | K=5 | K=7 | K=9 | K=15 | K=31 | K=63 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| FP32 2 blocks | 270.9 | 294.4 | 307.6 | 325.2 | 395.6 | 543.2 | 854.6 |
+| FP32 4 blocks | 290.3 | 315.3 | 326.2 | 343.5 | 399.9 | 588.2 | 922.2 |
+| FP32 8 blocks | 285.2 | 303.7 | 314.7 | 328.2 | 387.5 | 586.2 | 874.9 |
+| FP32 two-pass | 343.8 | 343.5 | 342.6 | 340.2 | 336.4 | 336.0 | 404.9 |
+| FP32 independent cluster | 210.3 | 219.7 | 223.5 | 215.5 | 256.4 | 375.4 | 638.4 |
+| FP32 fused | 174.5 | 174.7 | 174.5 | 174.6 | 176.4 | 275.0 | 586.1 |
+| FP16 2 blocks | 215.4 | 242.1 | 270.8 | 301.6 | 373.4 | 520.8 | 815.5 |
+| FP16 4 blocks | 205.2 | 227.4 | 244.2 | 282.7 | 371.0 | 491.3 | 797.0 |
+| FP16 8 blocks | 209.5 | 230.0 | 271.6 | 285.2 | 371.0 | 501.7 | 810.3 |
+| FP16 two-pass | 279.9 | 280.0 | 285.2 | 270.8 | 284.1 | 311.5 | 399.9 |
+| FP16 independent cluster | 143.6 | 150.1 | 166.5 | 186.9 | 224.7 | 337.0 | 589.6 |
+| FP16 fused | 78.3 | 96.7 | 106.8 | 127.3 | 170.5 | 283.1 | 614.0 |
+
+The same filter sweep expressed as effective bandwidth counts one read of the
+image and filter and one write of the output. The independently timed
+[square image sweep](#cuda-separable-kernels-on-16-december) also includes 4096²
+at K = 15, so those bandwidths can differ slightly.
+
+| FP32 GB/s | K=3 | K=5 | K=7 | K=9 | K=15 | K=31 | K=63 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `cuda_sep_fused` | 769 | 768 | 769 | 769 | 761 | 488 | 229 |
+| `cuda_sep_2pass` | 390 | 391 | 392 | 394 | 399 | 399 | 331 |
+| `cuda_sep_cluster` | 638 | 611 | 600 | 623 | 523 | 358 | 210 |
+| `cuda_sep_persistent` | 495 | 456 | 436 | 413 | 339 | 247 | 157 |
+| `cuda_sep_persistent_4` | 462 | 426 | 411 | 391 | 336 | 228 | 146 |
+| `cuda_sep_persistent_8` | 471 | 442 | 427 | 409 | 346 | 229 | 153 |
+
+| FP16 GB/s | K=3 | K=5 | K=7 | K=9 | K=15 | K=31 | K=63 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `cuda_sep_fused` | 857 | 694 | 628 | 527 | 394 | 237 | 109 |
+| `cuda_sep_2pass` | 240 | 240 | 235 | 248 | 236 | 215 | 168 |
+| `cuda_sep_cluster` | 467 | 447 | 403 | 359 | 299 | 199 | 114 |
+| `cuda_sep_persistent` | 312 | 277 | 248 | 222 | 180 | 129 | 82 |
+| `cuda_sep_persistent_4` | 327 | 295 | 275 | 237 | 181 | 137 | 84 |
+| `cuda_sep_persistent_8` | 320 | 292 | 247 | 235 | 181 | 134 | 83 |
+
+### Image width at height 4096 and K = 63
+
+Each speedup divides the two-block time by the four- or eight-block time
+at the same width and precision. Values above 1 mean a faster strip.
+
+![Latency and speedup over two persistent blocks by width in FP32 and FP16](../figures/cluster_sizes.svg)
+
+| Dtype and backend | 512 | 1024 | 2048 | 4096 | 8192 |
+|---|---:|---:|---:|---:|---:|
+| FP32 2 blocks | 328.4 | 326.3 | 432.7 | 844.7 | 1741.6 |
+| FP32 4 blocks | 173.7 | 222.1 | 432.6 | 914.0 | 1663.5 |
+| FP32 8 blocks | 126.5 | 226.2 | 455.6 | 868.8 | 1669.2 |
+| FP32 two-pass | 66.4 | 111.1 | 210.5 | 407.1 | 783.9 |
+| FP16 2 blocks | 340.9 | 345.0 | 443.7 | 816.0 | 1548.8 |
+| FP16 4 blocks | 181.2 | 232.9 | 427.6 | 804.7 | 1497.6 |
+| FP16 8 blocks | 131.9 | 238.3 | 435.2 | 801.2 | 1501.6 |
+| FP16 two-pass | 66.3 | 111.4 | 203.1 | 396.8 | 772.6 |
+
+The width and filter sweeps independently measured 4096² at K = 63. In FP16 the 4- and 8-block
+ordering switched between runs of the two sweeps, so the small difference
+does not establish a consistent winner.
+
+### Profiler check at K = 63
+
+At 4096², sharing the horizontal results within each pair cut the total
+from 157.50 to 141.26 FMAs per pixel. Persistent strips brought the count down to
+126, matching both passes of two-pass combined. Yet the fastest persistent
+configuration took 854.6 µs against 404.9 µs for two-pass. The timing bars
+use the FP32 filter sweep above. The FMA bars use separate Nsight Compute
+captures of the same workload.
+
+![Executed FMAs per output and latency for six FP32 configurations at K = 63](../figures/cluster_cost.svg)
+
+Nsight Compute confirmed the requested 1 × B × 1 cluster for each persistent
+capture, with 64 registers per thread and 32 KiB per block. All three executed
+exactly 126 FMAs per pixel at both widths. Each strip has one cluster and
+each step advances 128 × B rows. The calculated number of peer transfers
+counts complete 62-row prefixes sent over the full height of one strip.
+
+| Blocks B | Steps | Barriers per cluster | Prefix transfers per strip | Max active clusters | Occupancy at width 512 / 4096 | Barrier stall ratio at width 4096 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 16 | 32 | 16 | 84 | 16.66% / 26.19% | 0.711 |
+| 4 | 8 | 16 | 24 | 42 | 16.66% / 32.50% | 0.741 |
+| 8 | 4 | 8 | 28 | 21 | 25.21% / 32.61% | 1.206 |
+
+At width 512 there are only 16 clusters. Even the eight-block launch fits
+within the reported active cluster limit. More blocks can work concurrently
+and fewer steps remain per strip. At width 4096 there are 128 clusters.
+Nsight's capacity estimate is 168 concurrent blocks for all three sizes
+(84 × 2, 42 × 4 or 21 × 8). Increasing the size cannot raise that limit.
+The eight-block kernel sends more prefixes and shows more barrier stalls.
+These measurements do not isolate scheduling, remote stores and synchronization.
+
+**Validation.** The GPU suite passed 1,909 tests with 100 JAX skips.
+All 72 ring cases passed memcheck, racecheck, synccheck and initcheck with
+zero errors or hazards. They also passed in an 8.6+PTX build on the RTX 5080,
+which exercised fallback. A physical pre-SM90 device was unavailable.
+
+## Next steps
+
+- Measure intermediate filter sizes between K = 31 and 63 before choosing an
+  automatic crossover for the CUDA backend. Test a wider fused row window.
+- Limit dispatch to FP32, FP16 and BF16.
+- Reproduce the cuDNN accuracy margins in [design.md](design.md) on the GPU.
+  The original measurement script was lost.

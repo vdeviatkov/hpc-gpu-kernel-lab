@@ -64,8 +64,8 @@ gaussian_blur/
     triton/     Triton kernels: direct and two-pass separable, 2-D tiles
     jax/        JAX baseline (stub)
     tests/      test_gaussian_blur.py
-    benchmarks/ sweep.sh, run.py, capture.py, summarize.py, plot.py, precision.py
-    figures/    k_sweep.svg, size_sweep.svg
+    benchmarks/ sweep.sh, run.py, capture.py, summarize.py, cluster_summary.py, plot.py, precision.py
+    figures/    k_sweep.svg, size_sweep.svg, roofline.svg, cluster_cost.svg, cluster_sizes.svg
     docs/       design.md, results.md, benchmarking.md, profiling.md
 ```
 
@@ -115,16 +115,24 @@ Separate source conformance from broader shape/dtype experiments. Use the
 
 🟨 **In Progress.** Contract, reference and correctness suite, eight CUDA variants and two
 Triton variants, benchmarked and profiled on the RTX 5080: [results](docs/results.md)
-([benchmarking](docs/benchmarking.md), [profiling](docs/profiling.md)). At 4096² the fused
-separable kernel runs on the memory floor up to K = 15 and is fastest to K = 31; the
-two-pass kernel is fastest at K = 63. The opt-in
+([benchmarking](docs/benchmarking.md), [profiling](docs/profiling.md)). At 4096² with FP32
+intermediates, fusion wins the [CUDA comparison](docs/results.md#persistent-cluster-size)
+through K = 31 and two-pass wins at K = 63. At K = 15, fusion also wins across
+all 11 [image sizes](docs/results.md#cuda-separable-kernels-on-16-december). The opt-in
 [`cuda_sep_cluster`](docs/design.md#3-sharing-the-vertical-halo-inside-a-cluster)
 shares halo rows between two blocks. See the
 [cluster measurements](docs/results.md#cluster-comparison).
 [`cuda_sep_persistent`](docs/design.md#4-a-persistent-strip-with-no-repeated-horizontal-work)
-keeps the overlap as the cluster advances down a full image strip.
-See the [persistent measurements](docs/results.md#persistent-strip-comparison).
+keeps the overlap as the cluster advances down a full image strip. Set
+`cluster_blocks=2` (default), `4` or `8` for the
+[cluster size comparison](docs/results.md#persistent-cluster-size).
 JAX is not implemented.
+
+![FP32 execution time and FMA counts at K = 63 on the RTX 5080](figures/cluster_cost.svg)
+
+[Filter sweep](figures/k_sweep.svg) · [Size sweep](figures/size_sweep.svg) ·
+[Roofline](figures/roofline.svg) · [Cluster scaling](figures/cluster_sizes.svg) ·
+[Reproduce the figures](docs/benchmarking.md#reproduce)
 
 Follow the [optimization methodology](../../docs/methodology.md). When work
 begins, add evidence and update the [roadmap status](../../README.md#roadmap).

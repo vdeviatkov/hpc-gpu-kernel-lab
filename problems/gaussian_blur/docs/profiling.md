@@ -2,6 +2,10 @@
 
 [← Gaussian Blur](../README.md) · [Design](design.md) · [Results](results.md) · [Benchmarking](benchmarking.md) · **Profiling**
 
+The [roofline](results.md#roofline-including-the-cluster-kernels) uses modeled
+work and CUDA-event times. For executed FP32 FMAs at K = 63, see the
+[profiler comparison](results.md#profiler-check-at-k--63).
+
 Every Nsight Compute report is one call captured by [capture.py](../benchmarks/capture.py),
 after the backend has been checked against the reference, compiled and warmed up, with
 separable factors memoized as in the timed sweeps. Caches are **not** flushed
@@ -26,7 +30,9 @@ side and K (a K × K Gaussian, or the source's random kernel with `--random`),
 
 | Reports | Count | Contents |
 |---|---:|---|
-| `ncu/<backend>_<dtype>_k<K>` | 64 | Every CUDA kernel and Triton, FP32 and FP16, K = 3, 7, 15, 63, 4096² |
+| `ncu/<backend>_<dtype>_k<K>` | 64 | Baseline CUDA and Triton kernels, FP32 and FP16, K = 3, 7, 15, 63, 4096² |
+| `cluster_sizes/<backend>` | 6 | FP32 at 4096² and K = 63, including independent pairs and 2-, 4- and 8-block persistent strips |
+| `cluster_sizes/narrow_<backend>` | 3 | FP32 at height 4096, width 512 and K = 63, one per persistent size |
 | `ncu/copy_cuda_vec_<dtype>` | 2 | 07's copy at 4096²: the bandwidth control |
 | `ncu/l2_<backend>_fp32_s<side>` | 12 | `cuda_sep_2pass` and `cuda_sep_fused`, K = 15, 1024² to 8192²: the intermediate across the L2 |
 | `nsys/<backend>_fp32_s<side>_k15` | 10 | 20 calls of each separable backend and the tile kernel at 512² and 4096² |

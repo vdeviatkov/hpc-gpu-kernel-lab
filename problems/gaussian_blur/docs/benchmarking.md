@@ -9,14 +9,22 @@ study's sweeps. The scripts are conv1d's, adapted: lab-wide rules are in the
 
 ## Reproduce
 
-On cuda.0, from a checkout of this repository:
+From the repository root, regenerate all five SVGs in `problems/gaussian_blur/figures/`
+and PNG copies in the output directory with Matplotlib. This reads the checked-in
+[baseline](../benchmarks/measured_summary.json) and [cluster](../benchmarks/cluster_summary.json)
+summaries and requires no GPU.
+
+```bash
+python -m problems.gaussian_blur.benchmarks.plot artifacts/gaussian_blur
+```
+
+To repeat the baseline measurements on cuda.0, run the following commands.
+The [cluster study](#persistent-cluster-size) has a separate runner sequence.
 
 ```bash
 PYTHON=.venv/bin/python bash problems/gaussian_blur/benchmarks/sweep.sh artifacts/gaussian_blur 960
 PYTHONPATH=. .venv/bin/python -m problems.gaussian_blur.benchmarks.precision \
     artifacts/gaussian_blur/precision.json
-# where matplotlib is installed, after copying measured_summary.json:
-python -m problems.gaussian_blur.benchmarks.plot artifacts/gaussian_blur
 ```
 
 [sweep.sh](../benchmarks/sweep.sh) runs, in order:
@@ -28,7 +36,7 @@ python -m problems.gaussian_blur.benchmarks.plot artifacts/gaussian_blur
    - conv1d's [fma_peak.py](../../convolution_1d/benchmarks/fma_peak.py), unchanged: the
      FP32 FFMA ceiling and the SM clock it sustains (`fma_peak_{1,2,3}.json`).
    - **K sweep** (`ksweep_*.json`): 4096², K × K Gaussians, K = 3, 5, 7, 9, 15, 31, 63,
-     every kernel and cuDNN, FP32 and FP16.
+     the eight baseline kernels and cuDNN in FP32 and FP16.
    - **Size sweep** (`nsweep_*.json`): K = 15, 1024² to 8192², the same backends; sides are
      dense around the expected L2 boundaries (comment in run.py).
    - **Factorization** (`factor_*`, `factor_memo_*`): the separable backends at 512² (K = 7)
@@ -126,3 +134,58 @@ done
 
 Sum `smsp__sass_thread_inst_executed_op_ffma_pred_on.sum` over all kernels in
 a call and divide by 4096². For the two-pass backend both launches count.
+
+## Persistent cluster size
+
+Use the same build, cached factors and CUDA-event protocol as above. The
+`ksweep` comparison holds the image at 4096² and varies K. The `nsweep`
+comparison uses 11 square images with K = 15. The `strips`
+comparison holds height at 4096 and K at 63 while varying width. Each width
+has the same number of steps per cluster for a given block count.
+
+```bash
+set -e
+python -m pytest -q problems/gaussian_blur
+for tool in memcheck racecheck synccheck initcheck; do
+  compute-sanitizer --tool "$tool" --error-exitcode 1 python -m pytest -q \
+    problems/gaussian_blur -k persistent_ring
+done
+out=artifacts/gaussian_blur/cluster_sizes
+mkdir -p "$out"
+sizes=(cuda_sep_persistent cuda_sep_persistent_4 cuda_sep_persistent_8)
+methods=("${sizes[@]}" cuda_sep_cluster cuda_sep_fused cuda_sep_2pass)
+for r in 1 2 3; do
+  python -m problems.gaussian_blur.benchmarks.run ksweep \
+    --backends "${methods[@]}" --dtypes fp32 fp16 --output "$out/blocks_$r.json"
+  python -m problems.gaussian_blur.benchmarks.run nsweep \
+    --backends "${methods[@]}" --dtypes fp32 fp16 --output "$out/square_$r.json"
+  python -m problems.gaussian_blur.benchmarks.run strips \
+    --backends "${sizes[@]}" cuda_sep_2pass --dtypes fp32 fp16 --output "$out/width_$r.json"
+done
+metrics=smsp__sass_thread_inst_executed_op_ffma_pred_on.sum,launch__registers_per_thread
+metrics+=,launch__shared_mem_per_block_dynamic,sm__warps_active.avg.pct_of_peak_sustained_active
+metrics+=,smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio,launch__cluster_size
+capture_blur_profile() {
+  local name=$1 backend=$2 width=$3 report
+  ncu --profile-from-start off --cache-control none --metrics "$metrics" \
+    -o "$out/$name" python -m problems.gaussian_blur.benchmarks.capture \
+    "$backend" fp32 4096 63 --width "$width"
+  report="$out/$name.ncu-rep"
+  if [[ -f "${report}z" ]]; then report="${report}z"; fi
+  ncu --import "$report" --page raw --csv > "$out/$name.csv"
+}
+for b in "${methods[@]}"; do capture_blur_profile "$b" "$b" 4096; done
+for b in "${sizes[@]}"; do capture_blur_profile "narrow_$b" "$b" 512; done
+
+python -m problems.gaussian_blur.benchmarks.cluster_summary "$out"
+python -m problems.gaussian_blur.benchmarks.plot artifacts/gaussian_blur
+```
+
+[cluster_summary.py](../benchmarks/cluster_summary.py) checks the three runs per
+sweep and nine profiler exports, writes the compact JSON and prints the filter and
+square image bandwidth tables. Keep the independent timings for 4096² in each sweep separate.
+
+Before interpreting timings check the profiler reports for one
+`gaussian_blur_persistent` launch per call with `launch__cluster_size` equal
+to 2, 4 and 8 respectively. Devices unable to schedule a requested size use
+two-pass. A fallback run cannot measure how the persistent kernel scales.

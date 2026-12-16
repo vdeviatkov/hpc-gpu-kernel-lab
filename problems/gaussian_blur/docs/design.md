@@ -258,8 +258,11 @@ fallback. Verify the launched kernel name when profiling on another device.
 
 ## 4. A persistent strip with no repeated horizontal work
 
-Select `backend="cuda_sep_persistent"` for variant 7. Each 1 × 2 × 1 cluster
-owns 32 output columns for the full image height. The horizontal filter reads
+Select `backend="cuda_sep_persistent"` for variant 7. Set `cluster_blocks` to
+2 (default), 4 or 8. The benchmark aliases `cuda_sep_persistent_4` and
+`cuda_sep_persistent_8` select the same kernel with the corresponding launch size.
+Each 1 × B × 1 cluster owns 32 output columns for the full image height.
+The horizontal filter reads
 neighboring input columns as needed. Each output column has just one owner, so
 strips never need to exchange filtered values with other clusters.
 
@@ -270,26 +273,33 @@ the column pass reads the last S rows of the old slot, representing
 `[t+r, t+128+r)`. The first block primes the initial prefix once. Outside
 the image the kernel writes zero directly, skipping horizontal FMAs.
 
-| Step | Output rows | First block | Second block | Old → fresh slot |
-|---|---|---|---|---|
-| 0 | 0–255 | 0 | 1 | 0 → 1 |
-| 1 | 256–511 | 1 | 0 | 1 → 0 |
-| 2 | 512–767 | 0 | 1 | 0 → 1 |
+With B blocks, a step covers B × 128 output rows. The order of the tiles
+reverses at each step. For example, with four blocks the arrows below indicate
+the direction of remote stores. All four blocks compute concurrently.
 
-At each step the first block also pushes the last S new rows to the second
-block's old slot via `cluster.map_shared_rank()`. The second block keeps its
-own last S rows and becomes the first block in the next step. This role swap
-retains the next prefix locally, without copying or recomputing it. A cluster
-barrier before the writes protects any previous readers. A second barrier
-publishes all writes before the column windows read their local rings.
-Both blocks participate even when the last tile has no valid output rows.
+| Step | Output rows | Block ranks in increasing row order | Old → fresh slot |
+|---|---|---|---|
+| 0 | 0–511 | 0 → 1 → 2 → 3 | 0 → 1 |
+| 1 | 512–1023 | 3 → 2 → 1 → 0 | 1 → 0 |
+| 2 | 1024–1535 | 0 → 1 → 2 → 3 | 0 → 1 |
+
+Each block except the last in tile order pushes the last S new rows to its
+successor's old slot via `cluster.map_shared_rank()`. An interior block can
+receive its prefix and compute its own tail independently. The last block
+keeps its tail and becomes the first block in the next step. This retains the
+next prefix locally without copying or recomputing it. A cluster barrier
+before the writes protects previous readers. A second publishes all writes
+before the column windows read their local rings. All ranks participate even
+when some final tiles have no valid output rows.
 
 The valid horizontal rows consist of the initial prefix followed by successive
 disjoint 128-row intervals. Each valid pixel gets KW horizontal and KH vertical
 FMAs. The last odd column and partial 16-row groups use scalar loops.
 There is no global intermediate. With only `ceil(W/32)` clusters, the amount of
-parallel work depends on width alone. The cluster synchronizes twice per 256
-rows. These costs can outweigh the arithmetic savings.
+available work depends on width and cluster size. A full step uses two
+barriers per cluster and transfers `(B - 1) * S * 32` FP32 values across blocks.
+Increasing B reduces the number of barriers per strip but increases the number
+of boundaries that require a remote store.
 
-The ring requires KH ≤ 129. Larger filters or unavailable cluster support use
+The ring requires KH ≤ 129. Larger filters or an unavailable cluster size use
 FP32 two-pass. Rejected factorizations retain the existing direct fallback.

@@ -671,6 +671,8 @@ def test_separable_binding_rejects_invalid_arguments():
     bad = [
         (image, row, col, out, 2),  # variant: the direct ones use gaussian_blur
         (image, row, col, out, 8),
+        (image, row, col, out, 7, 3),
+        (image, row, col, out, 6, 4),
         (image, torch.zeros(4, device="cuda"), col, out, 5),  # even KW
         (image, row, torch.zeros(2, device="cuda"), out, 5),  # even KH
         (image, row.half(), col, out, 5),  # factors are FP32 for every image dtype
@@ -763,6 +765,8 @@ SEPARABLE_BACKENDS = [
     "cuda_sep_fused",
     "cuda_sep_cluster",
     "cuda_sep_persistent",
+    "cuda_sep_persistent_4",
+    "cuda_sep_persistent_8",
 ]
 # Gaussian kernels from 1 x 1 to past a tile chunk along each axis, and two tall ones. The
 # fused kernel's tile is 32, 64 or 128 rows (KH <= 15, <= 47, larger) and its shared memory is
@@ -788,7 +792,8 @@ def test_cuda_sep_variants_agree(dtype, k):
     outs = {b: api.gaussian_blur(image, kernel, backend=b) for b in SEPARABLE_BACKENDS}
     assert torch.equal(outs["cuda_sep_fused"], outs["cuda_sep_2pass"])
     assert torch.equal(outs["cuda_sep_cluster"], outs["cuda_sep_2pass"])
-    assert torch.equal(outs["cuda_sep_persistent"], outs["cuda_sep_2pass"])
+    for name in ("cuda_sep_persistent", "cuda_sep_persistent_4", "cuda_sep_persistent_8"):
+        assert torch.equal(outs[name], outs["cuda_sep_2pass"])
     if dtype == torch.float32:
         assert torch.equal(outs["cuda_sep_2pass_lowp"], outs["cuda_sep_2pass"])
     for backend, out in outs.items():
@@ -839,9 +844,10 @@ def test_cuda_cluster_seams(dtype, h, w):
 
 @pytest.mark.parametrize("dtype", api.DTYPES)
 @pytest.mark.parametrize(
-    "h,w", [(1, 1), (127, 32), (128, 33), (129, 31), (256, 64), (257, 65), (1031, 67)]
+    "h,w", [(1, 1), (127, 32), (128, 33), (129, 31), (256, 64), (257, 65), (1031, 67), (2051, 9)]
 )
-def test_cuda_persistent_ring(dtype, h, w):
+@pytest.mark.parametrize("blocks", [2, 4, 8])
+def test_cuda_persistent_ring(dtype, h, w, blocks):
     """Both slot parities, repeated role swaps, partial groups and the KH=131 fallback."""
     ext = cuda_extension()
     dtype = api.DTYPES[dtype]
@@ -863,8 +869,22 @@ def test_cuda_persistent_ring(dtype, h, w):
         ]:
             row, col = s.randn(kw), s.randn(kh)
             ext.gaussian_blur_separable(image, row, col, expected, 3)
-            ext.gaussian_blur_separable(image, row, col, actual, 7)
+            ext.gaussian_blur_separable(image, row, col, actual, 7, blocks)
             assert torch.equal(actual, expected), (kh, kw)
+
+
+def test_persistent_cluster_sizes():
+    from problems.gaussian_blur.cuda import implementation
+
+    for blocks in (4, 8):
+        assert dispatch.resolve(api, f"cuda_sep_persistent_{blocks}") == (
+            "cuda",
+            {"variant": 7, "cluster_blocks": blocks},
+        )
+    image, kernel = torch.zeros(3, 5), torch.ones(3, 3)
+    for variant, blocks in [(7, 0), (7, 1), (7, 3), (7, 16), (6, 4), (3, 8)]:
+        with pytest.raises(ValueError, match="cluster_blocks"):
+            implementation.gaussian_blur(image, kernel, variant=variant, cluster_blocks=blocks)
 
 
 @pytest.mark.parametrize("backend", [*SEPARABLE_BACKENDS, "cuda"])

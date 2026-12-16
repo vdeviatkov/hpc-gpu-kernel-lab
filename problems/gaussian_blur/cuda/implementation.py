@@ -14,7 +14,8 @@ pass into an FP32 intermediate in global memory, then a column pass; 4
 (cuda_sep_cluster) exchanges halo rows within a two-block cluster for KH <= 65 on
 cluster-capable devices, otherwise using the existing fused path. Variant 7
 (cuda_sep_persistent) streams the full height through a per-block ring for KH <= 129,
-falling back to FP32 two-pass if the cluster path is unavailable. A kernel
+with 2, 4 or 8 blocks (named _4 and _8 for benchmarking). If the requested size
+is unavailable, the persistent path falls back to FP32 two-pass. A kernel
 separable_factors rejects, or one with KH + KW > MAX_CONST_TAPS, runs cuda_direct_tile
 instead (cuda_direct past MAX_CONST_TAPS taps), so every variant accepts every kernel.
 The factorization is an FP64 SVD on the host: it copies the kernel back and synchronizes
@@ -56,8 +57,14 @@ def direct_fallback(kernel):
     return 2 if kernel.numel() <= MAX_CONST_TAPS else 0
 
 
-def gaussian_blur(image, kernel, *, variant=DEFAULT_VARIANT, reg_outputs=REG_OUTPUTS):
-    """reg_outputs (R) applies to cuda_direct_tile only."""
+def gaussian_blur(
+    image, kernel, *, variant=DEFAULT_VARIANT, reg_outputs=REG_OUTPUTS, cluster_blocks=2
+):
+    """reg_outputs controls the direct tile, cluster_blocks the persistent strip."""
+    if cluster_blocks not in (2, 4, 8):
+        raise ValueError("cluster_blocks must be 2, 4 or 8")
+    if variant != 7 and cluster_blocks != 2:
+        raise ValueError("cluster_blocks applies only to cuda_sep_persistent")
     if variant not in range(len(VARIANT_NAMES)):
         raise ValueError(f"variant must be in 0..{len(VARIANT_NAMES) - 1}: {VARIANT_NAMES}")
     if reg_outputs not in REG_OUTPUT_CHOICES:
@@ -70,7 +77,7 @@ def gaussian_blur(image, kernel, *, variant=DEFAULT_VARIANT, reg_outputs=REG_OUT
         factors = api.separable_factors(kernel) if kh + kw <= MAX_CONST_TAPS else None
         if factors is not None:
             col, row = (f.to(image.device) for f in factors)
-            extension().gaussian_blur_separable(image, row, col, out, variant)
+            extension().gaussian_blur_separable(image, row, col, out, variant, cluster_blocks)
             return out
         variant = direct_fallback(kernel)
     if variant in (1, 2) and kernel.numel() > MAX_CONST_TAPS:

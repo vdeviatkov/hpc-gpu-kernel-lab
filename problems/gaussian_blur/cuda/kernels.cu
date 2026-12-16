@@ -405,7 +405,7 @@ void launch_fused(const T *image, T *out, int h, int w, int kh, int kw, int smem
 // A vertical pair owns 2H output rows. Each block computes its H rows plus
 // the outer halo (radius rows) and sends its radius rows at the internal seam
 // to its peer. Both column passes then use only local shared memory.
-constexpr int kClusterBlocks = 2;
+constexpr int kPairBlocks = 2;
 constexpr int kClusterRY = 16;
 constexpr int kClusterH = kBlockY * kClusterRY;
 
@@ -449,8 +449,8 @@ __global__ void gaussian_blur_cluster(const T *__restrict__ image, T *__restrict
 }
 
 // A cluster owns 32 columns for the entire image. A block produces H rows per
-// step, keeping two H-row slots. The lower block becomes the upper block at
-// the next step, so it already owns the overlap from the end of this one.
+// step, keeping two H-row slots. Reverse rank order each step so the last
+// block becomes the first and already owns the overlap from the previous step.
 constexpr int kStripW = kBlockX;
 constexpr int kStripRY = 16;
 constexpr int kStripH = kBlockY * kStripRY;
@@ -490,6 +490,7 @@ __global__ void gaussian_blur_persistent(const T *__restrict__ image, T *__restr
   const int rank = cluster.block_rank();
   extern __shared__ __align__(16) unsigned char smem_raw[];
   float *ring = reinterpret_cast<float *>(smem_raw);
+  const int blocks = cluster.num_blocks();
   const int radius = kh / 2, overlap = kh - 1;
   const int col0 = blockIdx.x * kStripW;
   const int tid = threadIdx.y * kBlockX + threadIdx.x;
@@ -504,19 +505,22 @@ __global__ void gaussian_blur_persistent(const T *__restrict__ image, T *__restr
       strip_row(image, h, w, i - radius, col0 + x, kw, ring + (kStripH - overlap + i) * kStripW + x,
                 nullptr);
   }
-  for (int base = 0, phase = 0; base < h; base += 2 * kStripH, phase ^= 1) {
-    const bool first = rank == phase;
-    const int top = base + (first ? 0 : kStripH);
+  for (int base = 0, phase = 0; base < h; base += blocks * kStripH, phase ^= 1) {
+    const int tile = phase == 0 ? rank : blocks - 1 - rank;
+    const int top = base + tile * kStripH;
     const int old = phase * kStripH;
     const int fresh = kStripH - old;
-    // Make both blocks resident before any peer access, and wait for the
-    // preceding column pass before reusing either block's ring slots.
+    // Wait for every preceding reader before reusing slots. All ranks remain
+    // in the loop even if this step's final tiles are outside the image.
     cluster.sync();
-    float *other = cluster.map_shared_rank(ring, rank ^ 1);
+    // Each interior block receives the prefix in its old slot and sends the
+    // tail of its fresh slot independently. The last keeps its own tail.
+    const int next = rank + (phase == 0 ? 1 : -1);
+    float *other = tile + 1 < blocks ? cluster.map_shared_rank(ring, next) : nullptr;
     for (int d = y; d < kStripH; d += stride) {
       const int i = kStripH - 1 - d;
       // New rows [top+r, top+H+r). The last S rows are the next tile's prefix.
-      float *peer = first && d < overlap ? other + (old + i) * kStripW + x : nullptr;
+      float *peer = other && d < overlap ? other + (old + i) * kStripW + x : nullptr;
       strip_row(image, h, w, top + radius + i, col0 + x, kw, ring + (fresh + i) * kStripW + x,
                 peer);
     }
@@ -551,7 +555,7 @@ __global__ void gaussian_blur_persistent(const T *__restrict__ image, T *__restr
 
 template <typename T>
 bool launch_cluster(const T *image, T *out, int h, int w, int kh, int kw, int device,
-                    cudaStream_t stream, bool persistent) {
+                    cudaStream_t stream, bool persistent, unsigned blocks) {
   // The persistent ring retains up to H overlap rows. The independent pair
   // stays within the default 48 KiB per block. The KH limits are 129 and 65, respectively.
   if (persistent ? kh - 1 > kStripH : (kClusterH + kh - 1) * kFusedW * sizeof(float) > 48 * 1024)
@@ -568,22 +572,22 @@ bool launch_cluster(const T *image, T *out, int h, int w, int kh, int kw, int de
   cudaLaunchConfig_t config{};
   config.blockDim = dim3(kBlockX, kBlockY);
   if (persistent) {
-    config.gridDim = dim3((int64_t(w) + kStripW - 1) / kStripW, kClusterBlocks);
+    config.gridDim = dim3((int64_t(w) + kStripW - 1) / kStripW, blocks);
     config.dynamicSmemBytes = kRingRows * kStripW * sizeof(float);
   } else {
-    constexpr int group = kClusterBlocks * kClusterH;
+    constexpr int group = kPairBlocks * kClusterH;
     config.gridDim =
-        dim3((int64_t(w) + kFusedW - 1) / kFusedW, ((h + group - 1) / group) * kClusterBlocks);
+        dim3((int64_t(w) + kFusedW - 1) / kFusedW, ((h + group - 1) / group) * kPairBlocks);
     config.dynamicSmemBytes = (kClusterH + kh - 1) * kFusedW * sizeof(float);
   }
   config.stream = stream;
   int max_blocks = 0;
   C10_CUDA_CHECK(cudaOccupancyMaxPotentialClusterSize(&max_blocks, kernel, &config));
-  if (max_blocks < kClusterBlocks)
+  if (max_blocks < static_cast<int>(blocks))
     return false;
   cudaLaunchAttribute attr{};
   attr.id = cudaLaunchAttributeClusterDimension;
-  attr.val.clusterDim = {1, kClusterBlocks, 1};
+  attr.val.clusterDim = {1, blocks, 1};
   config.attrs = &attr;
   config.numAttrs = 1;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, image, out, h, w, kh, kw));
@@ -655,7 +659,8 @@ void launch_gaussian_blur(const at::Tensor &image, const at::Tensor &kernel, at:
 }
 
 void launch_gaussian_blur_separable(const at::Tensor &image, const at::Tensor &row,
-                                    const at::Tensor &col, at::Tensor out, int64_t variant) {
+                                    const at::Tensor &col, at::Tensor out, int64_t variant,
+                                    int64_t cluster_blocks) {
   const c10::cuda::CUDAGuard guard(image.device());
   const int device = image.get_device();
   const cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device).stream();
@@ -689,7 +694,8 @@ void launch_gaussian_blur_separable(const at::Tensor &image, const at::Tensor &r
         const int kh32 = static_cast<int>(kh), kw32 = static_cast<int>(kw);
 #if CUDART_VERSION >= 12000
         if ((variant == 6 || variant == 7) &&
-            launch_cluster(ip, op, h32, w32, kh32, kw32, device, stream, variant == 7))
+            launch_cluster(ip, op, h32, w32, kh32, kw32, device, stream, variant == 7,
+                           static_cast<unsigned>(cluster_blocks)))
           return;
 #endif
         if (fused) {

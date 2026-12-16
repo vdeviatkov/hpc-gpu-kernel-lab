@@ -10,6 +10,8 @@ Sweeps (the first argument; the rest are lab.bench options):
 - nsweep  K = 15, square images from 1024 to 8192 (NSWEEP): where the two-pass kernels,
           whose FP32 intermediate adds 8 bytes per pixel of traffic, part ways with the
           fused kernel at the 64 MiB L2.
+- strips  K = 63, height 4096, changing only width to vary the number of persistent
+          clusters while keeping the number of steps per cluster fixed at each size.
 - factor  the separable backends with the real per-call factorization (a host SVD that
           copies the kernel back and synchronizes): its cost, at the source's 512 x 512
           size and at 4096 x 4096.
@@ -42,6 +44,7 @@ NSWEEP = [1024, 1448, 1792, 2048, 2304, 2560, 2896, 3584, 4096, 5792, 8192]
 SWEEPS = {
     "ksweep": [cases._case(SIDE_KSWEEP, SIDE_KSWEEP, k, k) for k in KSWEEP],
     "nsweep": [cases._case(n, n, K_NSWEEP, K_NSWEEP) for n in NSWEEP],
+    "strips": [cases._case(4096, w, 63, 63) for w in (512, 1024, 2048, 4096, 8192)],
     "factor": [cases._case(512, 512, 7, 7), cases._case(4096, 4096, 15, 15)],
 }
 SWEEPS["factor_memo"] = SWEEPS["factor"]

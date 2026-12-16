@@ -1,22 +1,6 @@
-"""Plot the K sweep against the roofline and the size sweep from measured_summary.json.
+"""Render the baseline and cluster sweeps from tracked summaries, without a CUDA device.
 
 python -m problems.gaussian_blur.benchmarks.plot artifacts/gaussian_blur
-
-figures/k_sweep.svg: 4096 x 4096, K x K Gaussians, K = 3 to 63. Top row: latency against K
-with three model floors: the direct filter's compute floor (2 K^2 FLOP per pixel at the
-measured FFMA peak), the separable compute floor (4 K), and the memory floor (image and
-output once at 07's cuda_vec copy bandwidth on the same image). Where a separable curve
-crosses below the direct ones is the crossover. Bottom row: the roofline, each point at
-its own algorithm's intensity (algorithm FLOPs per logical byte), achieved algorithm
-TFLOP/s under min(peak, intensity * bandwidth). FP32 and FP16 panels; one y-scale each.
-
-figures/size_sweep.svg: K = 15, effective GB/s against logical traffic per call with the
-64 MiB L2 marked: where the two-pass kernels' intermediate falls out of L2.
-
-Seven backends are drawn, one per categorical slot of the lab palette (as in conv1d and
-08). cuda_direct_const tracks cuda_direct and cuda_sep_2pass_lowp tracks cuda_sep_2pass
-closely; both are in the tables in docs/results.md. Each point is the median of three run
-medians.
 """
 
 import json
@@ -25,185 +9,414 @@ from pathlib import Path
 
 import matplotlib
 
+from problems.gaussian_blur.benchmarks.cluster_summary import SIZES, TARGET, bandwidth, medians
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.ticker import NullLocator, StrMethodFormatter  # noqa: E402
 
-SERIES = (
-    ("cuda_direct", "#2a78d6", "o", "-"),
-    ("cuda_direct_tile", "#eb6834", "D", "-"),
-    ("triton_direct", "#1baf7a", "s", "-"),
-    ("pytorch", "#eda100", "^", "-"),
-    ("cuda_sep_2pass", "#e87ba4", "v", (0, (4, 1.5))),
-    ("cuda_sep_fused", "#008300", "X", (0, (4, 1.5))),
-    ("triton_sep", "#6250d6", "P", (0, (4, 1.5))),
+BASE = Path(__file__).parents[1]
+INK, MUTED, GRID, PAPER = "#15283c", "#516176", "#dde4eb", "#ffffff"
+GREEN, BLUE, ORANGE, PURPLE = "#007d68", "#235db5", "#c84c13", "#7643b6"
+PANELS = ("fp32", "fp16")
+FUSED, TWO, PAIR = "cuda_sep_fused", "cuda_sep_2pass", "cuda_sep_cluster"
+# Keys, display names, color, marker and line style. Keep methods consistent across panels.
+STYLE = {
+    FUSED: ("Fused", GREEN, "o", "-"),
+    TWO: ("Two-pass", BLUE, "s", "-"),
+    PAIR: ("Cluster pair", "#b42c25", "D", "--"),
+    "best_persistent": ("Best persistent", "#6630af", "P", "-."),
+    "cuda_sep_persistent": ("Persistent · 2", PURPLE, "o", "-"),
+    "cuda_sep_persistent_4": ("Persistent · 4", ORANGE, "^", "--"),
+    "cuda_sep_persistent_8": ("Persistent · 8", "#007e9d", "s", "-."),
+    "cuda_direct": ("Direct", "#586579", "o", "-"),
+    "cuda_direct_const": ("Constant", "#9f436c", "v", "--"),
+    "cuda_direct_tile": ("Tiled", ORANGE, "D", "-"),
+    "triton_direct": ("Triton direct", "#007e9d", "s", "-."),
+    "pytorch": ("cuDNN", "#956111", "^", "-"),
+    "cuda_sep_2pass_lowp": ("Two-pass lowp", "#a152a6", "+", ":"),
+    "triton_sep": ("Triton separable", "#546973", "x", "--"),
+}
+ORIGINAL = (
+    "cuda_direct",
+    "cuda_direct_const",
+    "cuda_direct_tile",
+    "triton_direct",
+    "pytorch",
+    FUSED,
+    TWO,
+    "cuda_sep_2pass_lowp",
+    "triton_sep",
 )
-LABELS = {"pytorch": "pytorch (cuDNN)"}
-PANELS = (("fp32", "FP32"), ("fp16", "FP16 (FP32 accumulation)"))
-STYLE = {"surface": "#fcfcfb", "text": "#0b0b0b", "muted": "#52514e", "grid": "#e4e3df"}
-L2_BYTES = 64 * 2**20
+CLUSTER = (FUSED, TWO, PAIR, *SIZES)
 
 
-def style_axis(ax, t):
-    ax.set_facecolor(t["surface"])
-    ax.grid(True, which="major", color=t["grid"], lw=0.8)
+def heading(fig, title, subtitle):
+    fig.text(0.048, 0.96, title, fontsize=17, weight="bold", va="top")
+    fig.text(0.048, 0.96 - 0.32 / fig.get_figheight(), subtitle, color=MUTED, va="top")
+
+
+def style(ax):
+    ax.grid(axis="y", color=GRID, lw=0.8)
     ax.set_axisbelow(True)
-    for spine in ax.spines.values():
-        spine.set_visible(False)
-    ax.tick_params(colors=t["muted"], length=0, labelsize=9)
+    ax.tick_params(colors=MUTED, length=0, labelsize=9, pad=5)
+    ax.spines[:].set_visible(False)
 
 
-def points(rows, sweep, backend, dtype, x, y):
-    data = sorted(
-        (r[x], r[y])
-        for r in rows
-        if (r["sweep"], r["backend"], r["dtype"]) == (sweep, backend, dtype)
+def highlights(data, dtype, by_size=False):
+    """Compare the independent pair with the pointwise best persistent size."""
+
+    def values(method):
+        if by_size:
+            return bandwidth(data, dtype, method)
+        return medians(data, "blocks", dtype, method)
+
+    # Take the best median, never the fastest individual run or event.
+    best = max if by_size else min
+    persistent = zip(*(values(m) for m in SIZES), strict=True)
+    return {PAIR: values(PAIR), "best_persistent": [best(v) for v in persistent]}
+
+
+def line(ax, method, x, y):
+    label, color, marker, ls = STYLE[method]
+    ax.plot(
+        x,
+        y,
+        label=label,
+        color=color,
+        marker=marker,
+        ls=ls,
+        lw=1.85,
+        ms=5.8,
+        mec=PAPER if marker not in ("+", "x") else color,
+        mew=1,
     )
-    return [a for a, _ in data], [b for _, b in data]
 
 
-def mark_kwargs(color, marker, ls, t):
-    return dict(color=color, lw=2, ls=ls, marker=marker, ms=6, mec=t["surface"], mew=1.2)
+def key(fig, ax, y, columns):
+    fig.legend(
+        *ax.get_legend_handles_labels(),
+        loc="upper center",
+        bbox_to_anchor=(0.51, y),
+        ncol=columns,
+        frameon=False,
+        fontsize=8.5 if columns > 6 else 9,
+        handlelength=2.1,
+        columnspacing=1.15,
+        handletextpad=0.55,
+    )
 
 
-def legend(fig, axes, t, ncol):
-    handles, labels = axes.flat[0].get_legend_handles_labels()
-    leg = fig.legend(
-        handles, labels, loc="lower center", ncol=ncol, frameon=False, fontsize=8.5,
-        bbox_to_anchor=(0.5, 0), handlelength=2.6,
-    )  # fmt: skip
-    for text in leg.get_texts():
-        text.set_color(t["text"])
+def ticks(ax, values):
+    ax.set_xscale("log", base=2)
+    ax.set_xticks(values, [str(v) for v in values])
+    ax.xaxis.set_minor_locator(NullLocator())
 
 
-def k_sweep(summary, root, t):
-    rows = summary["benchmarks"]
-    peak = summary["fma_peak"]["achieved_tflop_s"]
-    side = next(r["side"] for r in rows if r["sweep"] == "ksweep")
-    pixels = side * side
-    copy = {r["dtype"]: r for r in rows if r["backend"] == "copy_cuda_vec" and r["side"] == side}
-    fig, axes = plt.subplots(2, 2, figsize=(11, 9))
-    fig.patch.set_facecolor(t["surface"])
-    for col, (dtype, title) in enumerate(PANELS):
-        top, bottom = axes[0, col], axes[1, col]
-        for ax in (top, bottom):
-            style_axis(ax, t)
-        bw = copy[dtype]["effective_gb_s"]
-        e = 4 if dtype == "fp32" else 2
-        ks = sorted({r["k"] for r in rows if r["sweep"] == "ksweep" and r["dtype"] == dtype})
-        dense = [ks[0] * (ks[-1] / ks[0]) ** (i / 100) for i in range(101)]
-        memory_us = 2 * pixels * e / bw / 1e3
-        floors = (
-            ("direct compute floor, 2K² FLOP/px", [2 * pixels * k * k / peak / 1e6 for k in dense],
-             (0, (5, 2))),
-            ("separable compute floor, 4K FLOP/px", [4 * pixels * k / peak / 1e6 for k in dense],
-             (0, (1, 1.5))),
-        )  # fmt: skip
-        for label, values, ls in floors:
-            top.plot(dense, values, color=t["muted"], lw=1.3, ls=ls, label=label)
-        top.axhline(memory_us, color=t["text"], lw=1.3, ls=(0, (3, 1, 1, 1)),
-                    label="memory floor, image + output at copy bandwidth")  # fmt: skip
-        for backend, color, marker, ls in SERIES:
-            kw = mark_kwargs(color, marker, ls, t)
-            top.plot(*points(rows, "ksweep", backend, dtype, "k", "median_us"), **kw,
-                     label=LABELS.get(backend, backend))  # fmt: skip
-        top.set_xscale("log", base=2)
-        top.set_yscale("log")
-        top.set_xticks(ks)
-        top.set_xticklabels([str(k) for k in ks])
-        top.set_xlabel("Kernel side K (K × K, log scale)", color=t["muted"])
-        top.set_title(f"{title}, {side} × {side}", loc="left", fontsize=10, color=t["text"])
-
-        # Roofline: each point at its own algorithm's intensity.
-        sweep_rows = [
+def original(summary, name, dtype, method):
+    return sorted(
+        (
             r
-            for r in rows
-            if r["sweep"] == "ksweep" and r["dtype"] == dtype and "algorithm_intensity" in r
-        ]
-        lo = min(r["algorithm_intensity"] for r in sweep_rows) / 2
-        hi = max(r["algorithm_intensity"] for r in sweep_rows) * 2
-        xs = [lo * (hi / lo) ** (i / 200) for i in range(201)]
-        bottom.plot(xs, [min(peak, x * bw / 1e3) for x in xs], color=t["text"], lw=1.6,
-                    ls=(0, (5, 2)))  # fmt: skip
-        bottom.text(lo * 1.2, peak * 1.15, f"FFMA peak {peak:.1f} TFLOP/s (measured)", fontsize=8,
-                    color=t["muted"])  # fmt: skip
-        ridge = peak * 1e3 / bw  # FLOP/B where the bandwidth roof meets the peak
-        bottom.text(ridge / 9, ridge / 9 * bw / 1e3 * 1.5, f"{bw:.0f} GB/s (copy) →", fontsize=8,
-                    color=t["muted"], ha="right")  # fmt: skip
-        for backend, color, marker, ls in SERIES:
-            data = sorted((r["algorithm_intensity"], r["algorithm_tflop_s"]) for r in sweep_rows
-                          if r["backend"] == backend)  # fmt: skip
-            if data:
-                bottom.plot(
-                    [a for a, _ in data], [b for _, b in data], **mark_kwargs(color, marker, ls, t)
-                )
-        bottom.set_xscale("log")
-        bottom.set_yscale("log")
-        bottom.set_ylim(peak / 1000, peak * 2)
-        bottom.set_xlabel(
-            "Algorithm intensity, algorithm FLOPs / logical byte (log)", color=t["muted"]
+            for r in summary["benchmarks"]
+            if (r["sweep"], r["backend"], r["dtype"]) == (name, method, dtype)
+        ),
+        key=lambda r: (r["side"], r["k"]),
+    )
+
+
+def save(fig, root, name):
+    svg = BASE / "figures" / f"{name}.svg"
+    fig.savefig(svg, metadata={"Date": None})
+    # Matplotlib leaves trailing spaces after SVG path coordinates.
+    svg.write_text("\n".join(line.rstrip() for line in svg.read_text().splitlines()) + "\n")
+    fig.savefig(root / f"{name}.png", dpi=140)
+    plt.close(fig)
+
+
+def comparison(base, cluster, root, by_size):
+    """Overlay the cluster highlights on the baseline. Keep the full new sweep below."""
+    fig, axes = plt.subplots(2, 2, figsize=(12, 9.6))
+    fig.subplots_adjust(left=0.085, right=0.97, bottom=0.115, top=0.83, wspace=0.18, hspace=0.87)
+    if by_size:
+        heading(
+            fig,
+            "Gaussian blur by image size",
+            "RTX 5080   /   15 × 15 filter   /   Effective GB/s   /   Higher is better",
         )
-    axes[0, 0].set_ylabel("Latency µs (log, lower is better)", color=t["muted"])
-    axes[1, 0].set_ylabel("Achieved algorithm TFLOP/s (log)", color=t["muted"])
-    legend(fig, axes, t, ncol=4)
-    fig.suptitle(
-        f"Gaussian blur on {summary['environment'][0]['gpu']}: direct (solid) against separable "
-        "(dashed) as K grows (median of three runs)",
-        fontsize=10, color=t["text"], x=0.01, ha="left",
-    )  # fmt: skip
-    fig.tight_layout(rect=(0, 0.1, 1, 1))
-    save(fig, root, "k_sweep", t)
+    else:
+        heading(
+            fig,
+            "Gaussian blur by filter size",
+            "RTX 5080   /   4096 × 4096 image   /   Median latency in µs   /   Lower is better",
+        )
+    fig.text(
+        0.048,
+        0.888,
+        "01    Baseline (7 Dec 2026) with cluster pair and best persistent (16 Dec)",
+        weight="bold",
+        fontsize=11,
+    )
+    fig.text(
+        0.048,
+        0.428,
+        "02    CUDA separable kernels     ·     16 Dec 2026",
+        weight="bold",
+        fontsize=11,
+    )
+
+    for i, dtype in enumerate(PANELS):
+        top, bottom = axes[:, i]
+        for ax in (top, bottom):
+            style(ax)
+            ax.set_title(dtype.upper(), loc="left", fontsize=10, weight="bold")
+            if by_size:
+                ticks(ax, [1024, 1448, 2048, 2896, 4096, 5792, 8192])
+                ax.set_xlabel("Square image side (pixels, log scale)")
+            else:
+                ticks(ax, cluster["blocks"]["k"])
+                ax.set_xlabel("Filter side K (log scale)")
+        if by_size:
+            sides = cluster["square"]["side"]
+            copies = [
+                r for r in original(base, "copy", dtype, "copy_cuda_vec") if r["side"] in sides
+            ]
+            top.plot(
+                [r["side"] for r in copies],
+                [r["effective_gb_s"] for r in copies],
+                color=INK,
+                ls="--",
+                label="Copy",
+                lw=1.6,
+            )
+            # L2 transition band for 2 and 3 live image buffers, as in the original figure.
+            e = 4 if dtype == "fp32" else 2
+            lo, hi = [(64 * 2**20 / (n * e)) ** 0.5 for n in (3, 2)]
+            top.axvspan(lo, hi, color=GRID, alpha=0.65, lw=0)
+            top.text(
+                (lo * hi) ** 0.5,
+                0.93,
+                "L2",
+                transform=top.get_xaxis_transform(),
+                ha="center",
+                color=MUTED,
+                fontsize=9,
+            )
+            top.set_ylim(0, 2450)
+            bottom.set_ylim(0, 900 if not i else 450)
+        else:
+            top.set_yscale("log")
+            top.set_ylim(1, 400000)
+            bottom.set_ylim(0, 1000)
+            pixels = 4096**2
+            peak = base["fma_peak"]["achieved_tflop_s"]
+            bw = next(
+                r["effective_gb_s"]
+                for r in original(base, "copy", dtype, "copy_cuda_vec")
+                if r["side"] == 4096
+            )
+            ks = cluster["blocks"]["k"]
+            top.plot(
+                ks,
+                [2 * pixels * k**2 / peak / 1e6 for k in ks],
+                color=MUTED,
+                lw=1.25,
+                ls="--",
+                label="Direct floor",
+            )
+            top.plot(
+                ks,
+                [4 * pixels * k / peak / 1e6 for k in ks],
+                color=MUTED,
+                lw=1.25,
+                ls=":",
+                label="Separable floor",
+            )
+            top.axhline(
+                2 * pixels * (4 if not i else 2) / bw / 1e3,
+                color=INK,
+                lw=1.25,
+                ls="-.",
+                label="Copy floor",
+            )
+        for m in ORIGINAL:
+            rows = original(base, "nsweep" if by_size else "ksweep", dtype, m)
+            line(
+                top,
+                m,
+                [r["side" if by_size else "k"] for r in rows],
+                [r["effective_gb_s" if by_size else "median_us"] for r in rows],
+            )
+        for m, values in highlights(cluster, dtype, by_size).items():
+            line(top, m, sides if by_size else ks, values)
+        for m in CLUSTER:
+            if by_size:
+                line(bottom, m, sides, bandwidth(cluster, dtype, m))
+            else:
+                line(bottom, m, ks, medians(cluster, "blocks", dtype, m))
+    axes[0, 0].set_ylabel("Effective GB/s" if by_size else "Latency (µs, log scale)")
+    axes[1, 0].set_ylabel("Effective GB/s" if by_size else "Latency (µs)")
+    key(fig, axes[0, 0], 0.524, 6 if by_size else 7)
+    key(fig, axes[1, 0], 0.057, 6)
+    save(fig, root, "size_sweep" if by_size else "k_sweep")
 
 
-def size_sweep(summary, root, t):
-    rows = summary["benchmarks"]
-    fig, axes = plt.subplots(1, 2, figsize=(11, 5), sharey=True)
-    fig.patch.set_facecolor(t["surface"])
-    top = max(r["effective_gb_s"] for r in rows if r["sweep"] in ("nsweep", "copy")) * 1.1
-    for ax, (dtype, title) in zip(axes, PANELS, strict=True):
-        style_axis(ax, t)
-        ax.axvspan(L2_BYTES / 1.5 / 1e6, L2_BYTES / 1e6, color=t["grid"], alpha=0.6, lw=0)
-        ax.text(L2_BYTES / 1.22 / 1e6, top * 0.9, "64 MiB L2\nfills", ha="center", va="bottom",
-                fontsize=8, color=t["muted"])  # fmt: skip
-        sides = {r["side"] for r in rows if r["sweep"] == "nsweep"}
-        copy = sorted((r["logical_bytes"], r["effective_gb_s"]) for r in rows
-                      if r["sweep"] == "copy" and r["dtype"] == dtype
-                      and r["backend"] == "copy_cuda_vec" and r["side"] in sides)  # fmt: skip
-        ax.plot([a / 1e6 for a, _ in copy], [b for _, b in copy], color=t["text"], lw=1.6,
-                ls=(0, (5, 2)), label="ceiling: copy cuda_vec (07, plain copy)")  # fmt: skip
-        for backend, color, marker, ls in SERIES:
-            x, y = points(rows, "nsweep", backend, dtype, "logical_bytes", "effective_gb_s")
-            if x:
-                ax.plot([v / 1e6 for v in x], y, **mark_kwargs(color, marker, ls, t),
-                        label=LABELS.get(backend, backend))  # fmt: skip
+def roofline(base, cluster, root):
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5.4))
+    fig.subplots_adjust(left=0.085, right=0.965, top=0.76, bottom=0.26, wspace=0.19)
+    heading(
+        fig,
+        "How closely each kernel approaches the roofline",
+        "RTX 5080  /  4096² / Baseline 7 Dec 2026  /  Cluster pair and best persistent 16 Dec",
+    )
+    peak = base["fma_peak"]["achieved_tflop_s"]
+    for ax, dtype in zip(axes, PANELS, strict=True):
+        style(ax)
+        bw = next(
+            r["effective_gb_s"]
+            for r in original(base, "copy", dtype, "copy_cuda_vec")
+            if r["side"] == 4096
+        )
+        xs = [0.6, peak * 1e3 / bw, 4000]
+        ax.plot(xs, [min(peak, x * bw / 1e3) for x in xs], color=INK, lw=1.6, ls="--")
+        ax.set_title(
+            f"{dtype.upper()}    ·    {bw:.0f} GB/s copy    ·    {peak:.1f} TFLOP/s peak",
+            loc="left",
+            fontsize=10,
+            weight="bold",
+        )
+        for m in ORIGINAL:
+            rows = original(base, "ksweep", dtype, m)
+            line(
+                ax,
+                m,
+                [r["algorithm_intensity"] for r in rows],
+                [r["algorithm_tflop_s"] for r in rows],
+            )
+        pixels = 4096**2
+        ks = cluster["blocks"]["k"]
+        logical = [(2 * pixels + k * k) * (4 if dtype == "fp32" else 2) for k in ks]
+        for m, times in highlights(cluster, dtype).items():
+            # Each 128-row block in a pair computes one outer radius of extra rows.
+            # A persistent strip computes every horizontal result exactly once.
+            work = [2 * pixels * (2 * k + (k * (k // 2) / 128 if m == PAIR else 0)) for k in ks]
+            line(
+                ax,
+                m,
+                [f / b for f, b in zip(work, logical, strict=True)],
+                [f / t / 1e6 for f, t in zip(work, times, strict=True)],
+            )
         ax.set_xscale("log")
-        ax.set_title(title, loc="left", fontsize=10, color=t["text"])
-        ax.set_xlabel("Logical traffic per call, 2·h·w·e (MB, log scale)", color=t["muted"])
-    axes[0].set_ylabel("Effective GB/s at K = 15 (higher is better)", color=t["muted"])
-    axes[0].set_ylim(0, top)
-    legend(fig, axes, t, ncol=4)
-    fig.suptitle(
-        f"Gaussian blur on {summary['environment'][0]['gpu']}, K = 15, 1024² to 8192²: inputs "
-        "reused, allocation included, median of three runs",
-        fontsize=10, color=t["text"], x=0.01, ha="left",
-    )  # fmt: skip
-    fig.tight_layout(rect=(0, 0.12, 1, 1))
-    save(fig, root, "size_sweep", t)
+        ax.set_yscale("log")
+        ax.set_ylim(0.08, 100)
+        ax.set_xlabel("Algorithm FLOPs per logical byte (log scale)")
+    axes[0].set_ylabel("Algorithm TFLOP/s (log scale)")
+    key(fig, axes[0], 0.15, 6)
+    save(fig, root, "roofline")
 
 
-def save(fig, root, name, t):
-    target = Path(__file__).parents[1] / "figures" / f"{name}.svg"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(target, facecolor=t["surface"])
-    fig.savefig(root / f"{name}.png", dpi=140, facecolor=t["surface"])
+def cluster_sizes(data, root):
+    fig, axes = plt.subplots(2, 2, figsize=(12, 6.8), height_ratios=[3.3, 1])
+    fig.subplots_adjust(left=0.10, right=0.975, top=0.79, bottom=0.115, hspace=0.79, wspace=0.22)
+    heading(
+        fig,
+        "Larger clusters help most on narrow images",
+        "RTX 5080   /   Height 4096   /   63 × 63 filter   /   32 columns per persistent cluster",
+    )
+    widths = data["width"]["width"]
+    for i, dtype in enumerate(PANELS):
+        ax, grid = axes[:, i]
+        style(ax)
+        ax.set_title(dtype.upper(), loc="left", weight="bold", fontsize=11)
+        for m in (TWO, *SIZES):
+            line(ax, m, widths, medians(data, "width", dtype, m))
+        ticks(ax, widths)
+        ax.set_xlim(widths[0] / 2**0.5, widths[-1] * 2**0.5)
+        ax.set_yscale("log", base=2)
+        ax.set_yticks([64, 128, 256, 512, 1024, 2048])
+        ax.yaxis.set_major_formatter(StrMethodFormatter("{x:.0f}"))
+        ax.set_xlabel("Image width (pixels)")
+        baseline = medians(data, "width", dtype, "cuda_sep_persistent")
+        grid.set_title("Speedup over two blocks    ·    higher is better", fontsize=9.5, loc="left")
+        grid.set_xlim(0, len(widths))
+        grid.set_ylim(0, 2)
+        grid.set_xticks([j + 0.5 for j in range(len(widths))], widths)
+        grid.set_yticks([1.5, 0.5], ["4 blocks", "8 blocks"])
+        grid.tick_params(length=0, labelsize=9)
+        grid.spines[:].set_visible(False)
+        for row, method in enumerate(list(SIZES)[1:]):
+            for j, t in enumerate(medians(data, "width", dtype, method)):
+                ratio = baseline[j] / t
+                color = GREEN if ratio >= 1.4 else "#d6f0e8" if ratio >= 1 else "#fbe8db"
+                grid.add_patch(plt.Rectangle((j, 1 - row), 1, 1, fc=color, ec=PAPER, lw=2))
+                grid.text(
+                    j + 0.5,
+                    1.5 - row,
+                    f"{ratio:.2f}×",
+                    color=PAPER if color == GREEN else INK,
+                    ha="center",
+                    va="center",
+                    weight="bold",
+                    fontsize=10,
+                )
+    axes[0, 0].set_ylabel("Latency (µs, log scale)")
+    key(fig, axes[0, 0], 0.065, 4)
+    save(fig, root, "cluster_sizes")
+
+
+def cost(data, root):
+    fig, axes = plt.subplots(1, 2, figsize=(11.6, 4.55))
+    fig.subplots_adjust(left=0.173, right=0.96, top=0.71, bottom=0.13, wspace=0.15)
+    heading(
+        fig,
+        "Equal arithmetic, different execution times",
+        "RTX 5080   /   4096 × 4096   /   FP32   /   63 × 63 filter   /   16 Dec 2026",
+    )
+    order = (FUSED, PAIR, *SIZES, TWO)
+    profiles = data["fp32_k63_profiles"]["4096"]
+    counts = [sum(k["ffma"] for k in profiles[m]) / 4096**2 for m in order]
+    times = [medians(data, "blocks", "fp32", m)[data["blocks"]["k"].index(63)] for m in order]
+    for ax, title, values in zip(
+        axes, ["Executed FMAs per pixel", "Median latency (µs)"], [counts, times], strict=True
+    ):
+        style(ax)
+        ax.grid(False)
+        ax.grid(axis="x", color=GRID)
+        ax.set_title(title, loc="left", weight="bold", fontsize=10.5)
+        bars = ax.barh(range(len(order)), values, height=0.57, color=[STYLE[m][1] for m in order])
+        ax.invert_yaxis()
+        ax.set_xlim(0, max(values) * 1.21)
+        ax.set_yticks([])
+        ax.bar_label(bars, fmt="%.2f" if ax is axes[0] else "%.1f", padding=5, fontsize=9)
+    axes[0].set_yticks(range(len(order)), [STYLE[m][0] for m in order])
+    save(fig, root, "cluster_cost")
 
 
 def main():
     root = Path(sys.argv[1] if len(sys.argv) > 1 else "artifacts/gaussian_blur")
     root.mkdir(parents=True, exist_ok=True)
-    summary = json.loads((Path(__file__).parent / "measured_summary.json").read_text())
-    plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 10, "svg.fonttype": "path"})
-    k_sweep(summary, root, STYLE)
-    size_sweep(summary, root, STYLE)
+    (BASE / "figures").mkdir(exist_ok=True)
+    base = json.loads(Path(__file__).with_name("measured_summary.json").read_text())
+    data = json.loads(TARGET.read_text())
+    if base["environment"][0]["gpu"] != data["gpu"]:
+        raise ValueError("Cannot compare measurements from different GPUs")
+    plt.rcParams.update(
+        {
+            "font.family": "DejaVu Sans",
+            "font.size": 10,
+            "svg.fonttype": "path",
+            "svg.hashsalt": "gaussian-blur",
+            "text.color": INK,
+            "axes.labelcolor": MUTED,
+            "axes.titlecolor": INK,
+            "axes.labelsize": 9.5,
+            "figure.facecolor": PAPER,
+        }
+    )
+    comparison(base, data, root, False)
+    comparison(base, data, root, True)
+    roofline(base, data, root)
+    cluster_sizes(data, root)
+    cost(data, root)
 
 
 if __name__ == "__main__":
